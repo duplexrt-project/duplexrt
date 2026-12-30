@@ -1180,8 +1180,8 @@ def create_http_server(
 
 def add_common_engine_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--backend", default="auto", choices=["auto", "metal", "cuda"])
-    parser.add_argument("--precision", default="auto", choices=["auto", "bf16", "mxfp4", "fp8", "int4"])
-    parser.add_argument("--quantization", default=None, help="Quantization mode (auto, 4bit, mxfp4, int4, fp8, none)")
+    parser.add_argument("--precision", default="auto", choices=["auto", "bf16", "mxfp4", "fp8", "int8", "int4"])
+    parser.add_argument("--quantization", default=None, help="Quantization mode (auto, 4bit, 8bit, mxfp4, int4, int8, fp8, none)")
     parser.add_argument("--dtype", default=None, help="Activation/weight dtype when unquantized (auto, bfloat16, bf16)")
     parser.add_argument("--trust-remote-code", action="store_true", help="Accepted for CLI flag compatibility (models execute native C++/Metal/CUDA graphs)")
     parser.add_argument("--tensor-parallel-size", "--tp", "--tp-size", dest="tensor_parallel_size", type=int, default=1, help="Tensor parallel degree (single-device: 1)")

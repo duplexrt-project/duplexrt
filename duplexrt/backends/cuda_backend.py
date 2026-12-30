@@ -711,13 +711,13 @@ class CudaBackend(BackendDevice):
 
         elif precision == "int8":
             w_i8 = torch.empty((out_features, in_features), dtype=torch.int8, device=self.device)
-            w_sc = torch.empty((out_features, 1), dtype=torch.bfloat16, device=self.device)
+            w_sc = torch.empty((out_features, 1), dtype=torch.float32, device=self.device)
             for r0 in range(0, out_features, row_chunk):
                 r1 = min(out_features, r0 + row_chunk)
                 w_c = self._slice_to_device_f32(weight_f32, r0, r1)
                 sc = torch.clamp(w_c.abs().amax(dim=-1, keepdim=True), min=1e-8) * (1.0 / 127.0)
                 w_i8[r0:r1].copy_(torch.clamp(torch.round(w_c / sc), -127.0, 127.0).to(torch.int8))
-                w_sc[r0:r1].copy_(sc.to(torch.bfloat16))
+                w_sc[r0:r1].copy_(sc)
             payload = ("int8", w_i8, w_sc, None, in_features)
 
         elif precision == "bf16":
@@ -881,22 +881,39 @@ class CudaBackend(BackendDevice):
                 f"INT8 group mismatch for in_features={in_features}: qweight={qw_c.shape}, scales={scales.shape}"
             )
         gs = in_features // num_groups
-        if qw_c.dtype == np.uint8 and bi_np is None and zr_np is None:
-            # Offset-binary unsigned uint8 [0, 255] with zero-point 128 -> signed int8 [-128, 127]
-            qw_i8_np = (qw_c ^ np.uint8(0x80)).view(np.int8)
-            qw_dev = torch.as_tensor(np.ascontiguousarray(qw_i8_np), dtype=torch.int8, device=self.device)
-            bi_dev = None
-        elif qw_c.dtype == np.int8 and bi_np is None and zr_np is None:
-            qw_dev = torch.as_tensor(qw_c, dtype=torch.int8, device=self.device).contiguous()
-            bi_dev = None
+        if qw_c.dtype == np.uint8:
+            # Normalize unsigned uint8 [0, 255] -> signed int8 [-128, 127] via u = s + 128:
+            # u * sc + bi == s * sc + (bi + 128 * sc)
+            qw_i8_np = np.ascontiguousarray((qw_c ^ np.uint8(0x80)).view(np.int8))
+            qw_dev = torch.as_tensor(qw_i8_np, dtype=torch.int8, device=self.device).contiguous()
+            if bi_np is None and zr_np is None:
+                bi_dev = None
+            else:
+                base_bi = bi_np if bi_np is not None else (-zr_np * sc_np)  # type: ignore[operator]
+                eff_bi = base_bi + 128.0 * sc_np
+                bi_dev = (
+                    None
+                    if np.all(eff_bi == 0.0)
+                    else torch.as_tensor(
+                        np.ascontiguousarray(eff_bi), dtype=torch.float32, device=self.device
+                    ).contiguous()
+                )
         else:
-            dt_t = torch.uint8 if qw_c.dtype == np.uint8 else torch.int8
-            qw_dev = torch.as_tensor(qw_c, dtype=dt_t, device=self.device).contiguous()
-            eff_bi = bi_np if bi_np is not None else (
-                -zr_np * sc_np if zr_np is not None else (-128.0 * sc_np if qw_c.dtype == np.uint8 else np.zeros_like(sc_np))
-            )
-            bi_dev = torch.as_tensor(np.ascontiguousarray(eff_bi), dtype=torch.bfloat16, device=self.device)
-        sc_dev = torch.as_tensor(np.ascontiguousarray(sc_np), dtype=torch.bfloat16, device=self.device)
+            qw_dev = torch.as_tensor(qw_c, dtype=torch.int8, device=self.device).contiguous()
+            if bi_np is None and zr_np is None:
+                bi_dev = None
+            else:
+                eff_bi = bi_np if bi_np is not None else (-zr_np * sc_np)  # type: ignore[operator]
+                bi_dev = (
+                    None
+                    if np.all(eff_bi == 0.0)
+                    else torch.as_tensor(
+                        np.ascontiguousarray(eff_bi), dtype=torch.float32, device=self.device
+                    ).contiguous()
+                )
+        sc_dev = torch.as_tensor(
+            np.ascontiguousarray(sc_np), dtype=torch.float32, device=self.device
+        ).contiguous()
         return qw_dev, sc_dev, bi_dev, gs
 
     def prepare_prequantized_linear(
@@ -998,26 +1015,6 @@ class CudaBackend(BackendDevice):
             f"Unsupported CUDA pre-quantized linear format: bits={bits}, dtype={qw_c.dtype}"
         )
 
-    @staticmethod
-    def _dequant_cuda_int8_2d(
-        w_q: torch.Tensor,
-        w_sc: torch.Tensor,
-        w_bi: Optional[torch.Tensor],
-        gs: int,
-        out_dtype: torch.dtype,
-    ) -> torch.Tensor:
-        rows, cols = int(w_q.shape[0]), int(w_q.shape[1])
-        ng = int(w_sc.shape[-1])
-        if ng == 1:
-            out = w_q.to(out_dtype) * w_sc.to(out_dtype)
-            if w_bi is not None:
-                out = out + w_bi.to(out_dtype)
-            return out
-        qg = w_q.reshape(rows, ng, gs).to(out_dtype) * w_sc.to(out_dtype).unsqueeze(-1)
-        if w_bi is not None:
-            qg = qg + w_bi.to(out_dtype).unsqueeze(-1)
-        return qg.reshape(rows, cols)
-
     def quantized_linear(self, x: torch.Tensor, handle: QuantizedLinearHandle) -> torch.Tensor:
         tag = handle.payload[0]
         orig_shape = x.shape
@@ -1025,14 +1022,15 @@ class CudaBackend(BackendDevice):
         M = x.numel() // K
         if tag == "bf16":
             return F.linear(x, handle.payload[1], handle.bias)
-        if tag == "int8":
-            _, w_i8, w_sc, w_bi, gs = handle.payload
-            w_deq = self._dequant_cuda_int8_2d(w_i8, w_sc, w_bi, gs, x.dtype)
-            return F.linear(x, w_deq, handle.bias)
 
         empty_b = self._empty_bf16 if x.dtype == torch.bfloat16 else (
             self._empty_fp32 if x.dtype == torch.float32 else torch.empty((0,), dtype=x.dtype, device=self.device)
         )
+        if tag == "int8":
+            _, w_i8, w_sc, w_bi, gs = handle.payload
+            b_arg = handle.bias if handle.bias is not None else empty_b
+            bi_arg = w_bi if w_bi is not None else self._empty_fp32
+            return _C.cuda.int8_groupwise_gemm(x, w_i8, w_sc, bi_arg, b_arg, gs)
         b_arg = handle.bias if handle.bias is not None else empty_b
 
         if tag == "int4":
@@ -1157,19 +1155,19 @@ class CudaBackend(BackendDevice):
             def _to_i8_3d(arr: np.ndarray):
                 e_n, r_n, c_n = int(arr.shape[0]), int(arr.shape[1]), int(arr.shape[2])
                 q_out = torch.empty((e_n, r_n, c_n), dtype=torch.int8, device=self.device)
-                sc_out = torch.empty((e_n, r_n, 1), dtype=torch.bfloat16, device=self.device)
+                sc_out = torch.empty((e_n, r_n, 1), dtype=torch.float32, device=self.device)
                 for e0 in range(0, e_n, exp_chunk):
                     e1 = min(e_n, e0 + exp_chunk)
                     t = self._slice_to_device_f32(arr, e0, e1)
                     sc = torch.clamp(t.abs().amax(dim=-1, keepdim=True), min=1e-8) * (1.0 / 127.0)
                     q_out[e0:e1].copy_(torch.clamp(torch.round(t / sc), -127.0, 127.0).to(torch.int8))
-                    sc_out[e0:e1].copy_(sc.to(torch.bfloat16))
+                    sc_out[e0:e1].copy_(sc)
                 return q_out, sc_out
 
             gq, gsc = _to_i8_3d(gate_f32)
             uq, usc = _to_i8_3d(up_f32)
             dq, dsc = _to_i8_3d(down_f32)
-            payload = ("int8", gq, gsc, uq, usc, dq, dsc)
+            payload = ("int8", gq, gsc, None, uq, usc, None, dq, dsc, None, dim, expert_hidden_dim)
         elif precision == "bf16":
             def _to_bf16_3d(arr: np.ndarray):
                 e_n, r_n, c_n = int(arr.shape[0]), int(arr.shape[1]), int(arr.shape[2])
@@ -1322,34 +1320,18 @@ class CudaBackend(BackendDevice):
             dq, dsc, dbi, d_gs = self._unpack_cuda_int8(
                 d_c, down_scales, down_biases, down_zeros, expert_hidden_dim, (num_experts, dim)
             )
-            if gbi is None and ubi is None and dbi is None and g_gs == dim and u_gs == dim and d_gs == expert_hidden_dim:
-                return MoEExpertsHandle(
-                    num_experts=num_experts,
-                    dim=dim,
-                    expert_hidden_dim=expert_hidden_dim,
-                    precision="int8",
-                    payload=("int8", gq, gsc, uq, usc, dq, dsc),
-                )
-
-            def _deq_3d(wq3: torch.Tensor, sc3: torch.Tensor, bi3: Optional[torch.Tensor], gs3: int, cols3: int) -> torch.Tensor:
-                e_n, r_n = int(wq3.shape[0]), int(wq3.shape[1])
-                ng3 = int(sc3.shape[-1])
-                out3 = wq3.reshape(e_n, r_n, ng3, gs3).to(torch.bfloat16) * sc3.unsqueeze(-1)
-                if bi3 is not None:
-                    out3 = out3 + bi3.unsqueeze(-1)
-                return out3.reshape(e_n, r_n, cols3).contiguous()
-
+            if g_gs != u_gs:
+                raise ValueError(f"Mismatched gate/up INT8 MoE group sizes ({g_gs} vs {u_gs})")
+            if (gbi is not None) or (ubi is not None) or (dbi is not None):
+                gbi = gbi if gbi is not None else torch.zeros_like(gsc)
+                ubi = ubi if ubi is not None else torch.zeros_like(usc)
+                dbi = dbi if dbi is not None else torch.zeros_like(dsc)
             return MoEExpertsHandle(
                 num_experts=num_experts,
                 dim=dim,
                 expert_hidden_dim=expert_hidden_dim,
-                precision="bf16",
-                payload=(
-                    "bf16",
-                    _deq_3d(gq, gsc, gbi, g_gs, dim),
-                    _deq_3d(uq, usc, ubi, u_gs, dim),
-                    _deq_3d(dq, dsc, dbi, d_gs, expert_hidden_dim),
-                ),
+                precision="int8",
+                payload=("int8", gq, gsc, gbi, uq, usc, ubi, dq, dsc, dbi, g_gs, d_gs),
             )
 
         g_qw, g_sc, g_zr, gs_in = self._unpack_cuda_int4(
@@ -1484,17 +1466,24 @@ class CudaBackend(BackendDevice):
             )
             return out_flat.reshape(orig_shape)
         if tag == "int8":
-            _, gq, gsc, uq, usc, dq, dsc = experts_handle.payload
-            idx_l = top_idx_i32.to(torch.long)
-            g_sel = gq.index_select(0, idx_l.reshape(-1)).to(x_flat.dtype) * gsc.index_select(0, idx_l.reshape(-1)).to(x_flat.dtype)
-            u_sel = uq.index_select(0, idx_l.reshape(-1)).to(x_flat.dtype) * usc.index_select(0, idx_l.reshape(-1)).to(x_flat.dtype)
-            d_sel = dq.index_select(0, idx_l.reshape(-1)).to(x_flat.dtype) * dsc.index_select(0, idx_l.reshape(-1)).to(x_flat.dtype)
-            x_rep = x_flat.unsqueeze(1).expand(M, top_k, D).reshape(M * top_k, D, 1)
-            gate = torch.bmm(g_sel, x_rep).squeeze(-1)
-            up = torch.bmm(u_sel, x_rep).squeeze(-1)
-            act = (F.silu(gate) * up).unsqueeze(-1)
-            down = torch.bmm(d_sel, act).squeeze(-1).reshape(M, top_k, D).to(torch.float32)
-            out_flat = (down * wts_f32.unsqueeze(-1)).sum(dim=1).to(x_flat.dtype)
+            _, gq, gsc, gbi, uq, usc, ubi, dq, dsc, dbi, gs_in, gs_hid = experts_handle.payload
+            ef = self._empty_fp32
+            out_flat = _C.cuda.moe_int8_grouped_gemm(
+                x_flat,
+                top_idx_i32,
+                wts_f32,
+                gq,
+                gsc,
+                gbi if gbi is not None else ef,
+                uq,
+                usc,
+                ubi if ubi is not None else ef,
+                dq,
+                dsc,
+                dbi if dbi is not None else ef,
+                gs_in,
+                gs_hid,
+            )
             return out_flat.reshape(orig_shape)
         raise ValueError(f"Unknown MoE experts tag: {tag}")
 
@@ -1675,9 +1664,12 @@ class CudaBackend(BackendDevice):
                 _, w_i8, w_sc, w_bi, gs = weight.payload
                 q_sel = torch.index_select(w_i8, 0, flat_ids)
                 s_sel = torch.index_select(w_sc, 0, flat_ids)
-                b_sel = torch.index_select(w_bi, 0, flat_ids) if w_bi is not None else None
-                deq = self._dequant_cuda_int8_2d(q_sel, s_sel, b_sel, gs, torch.bfloat16)
-                return deq.reshape(*token_ids.shape, weight.in_features)
+                ng = int(s_sel.shape[-1])
+                out = q_sel.reshape(-1, ng, gs).to(torch.float32) * s_sel.unsqueeze(-1)
+                if w_bi is not None:
+                    b_sel = torch.index_select(w_bi, 0, flat_ids)
+                    out = out + b_sel.unsqueeze(-1)
+                return out.to(torch.bfloat16).reshape(*token_ids.shape, weight.in_features)
             if tag == "fp8":
                 _, _u8, w_fp8, _w_fp8_t, w_sc = weight.payload
                 s_sel = torch.index_select(w_sc, 0, flat_ids).unsqueeze(-1)

@@ -82,6 +82,14 @@ torch::Tensor int4_groupwise_gemm(
     const torch::Tensor& bias,
     int32_t group_size);
 
+torch::Tensor int8_groupwise_gemm(
+    const torch::Tensor& x,
+    const torch::Tensor& qweight_i8,
+    const torch::Tensor& scales,
+    const torch::Tensor& qbiases,
+    const torch::Tensor& bias,
+    int32_t group_size);
+
 torch::Tensor fp8_gemv(
     const torch::Tensor& x,
     const torch::Tensor& qweight_u8,
@@ -125,6 +133,22 @@ torch::Tensor moe_fp8_grouped_gemm(
     const torch::Tensor& up_sc,
     const torch::Tensor& down_u8,
     const torch::Tensor& down_sc);
+
+torch::Tensor moe_int8_grouped_gemm(
+    const torch::Tensor& x,
+    const torch::Tensor& top_indices,
+    const torch::Tensor& top_weights,
+    const torch::Tensor& gate_i8,
+    const torch::Tensor& gate_sc,
+    const torch::Tensor& gate_bi,
+    const torch::Tensor& up_i8,
+    const torch::Tensor& up_sc,
+    const torch::Tensor& up_bi,
+    const torch::Tensor& down_i8,
+    const torch::Tensor& down_sc,
+    const torch::Tensor& down_bi,
+    int32_t gs_in,
+    int32_t gs_hid);
 
 torch::Tensor moe_bf16_grouped_gemm(
     const torch::Tensor& x,

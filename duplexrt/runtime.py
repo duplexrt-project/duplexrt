@@ -590,7 +590,7 @@ def _resolve_engine_precision(
     dtype: Optional[str] = None,
 ) -> str:
     """Resolves effective runtime precision from `precision`, `quantization`, and `dtype` options."""
-    valid_precs = {"auto", "bf16", "mxfp4", "int4", "fp8"}
+    valid_precs = {"auto", "bf16", "mxfp4", "int4", "int8", "fp8"}
     prec = str(precision).strip().lower()
     if prec == "bfloat16":
         prec = "bf16"
@@ -604,11 +604,13 @@ def _resolve_engine_precision(
             quant_norm = "bf16"
         elif q == "4bit":
             quant_norm = "mxfp4" if backend.name == "metal" else "int4"
+        elif q == "8bit":
+            quant_norm = "int8"
         elif q in valid_precs:
             quant_norm = q
         else:
             raise ValueError(
-                f"Unsupported quantization '{quantization}'; expected 'auto', 'mxfp4', 'int4', 'fp8', or 'none'."
+                f"Unsupported quantization '{quantization}'; expected 'auto', '4bit', '8bit', 'mxfp4', 'int4', 'int8', 'fp8', or 'none'."
             )
 
     dtype_norm: Optional[str] = None

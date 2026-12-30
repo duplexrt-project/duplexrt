@@ -1142,7 +1142,7 @@ def bench4_barge_in_rollback_and_recovery(backend_name: str, quant_prec: str) ->
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--backend", default="auto", choices=["auto", "metal", "cuda"])
-    parser.add_argument("--quant", default="auto", choices=["auto", "mxfp4", "int4", "fp8"])
+    parser.add_argument("--quant", default="auto", choices=["auto", "mxfp4", "int4", "int8", "fp8"])
     parser.add_argument("--suite", default="all", choices=["all", "memory", "jitter", "latency", "rollback"])
     parser.add_argument("--out", default="")
     args = parser.parse_args()

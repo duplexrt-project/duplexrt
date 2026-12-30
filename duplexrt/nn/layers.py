@@ -132,9 +132,11 @@ def resolve_layer_precision(
         )
     if engine_precision == "bf16" or quant_tier == "bf16":
         return "bf16"
+    if engine_precision == "int8":
+        return ("int8" if (in_features % 32 == 0) else "bf16") if backend.name == "metal" else "int8"
     if quant_tier == "primary":
         return engine_precision
-    if engine_precision not in ("mxfp4", "int4", "int8", "fp8"):
+    if engine_precision not in ("mxfp4", "int4", "fp8"):
         raise ValueError(f"Unsupported engine precision '{engine_precision}'")
     if backend.name == "metal":
         return "int8" if (in_features % 32 == 0) else "bf16"

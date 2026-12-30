@@ -417,6 +417,49 @@ def verify_logical_tile_anchoring_and_3axis_mrope(backend_name: str, precision: 
     )
 
 
+def verify_fused_int8_linear_and_moe(backend_name: str) -> None:
+    from .backends import create_backend
+    from .nn.layers import Linear, MoE
+
+    rng = np.random.default_rng(2026)
+    be = create_backend(backend_name)
+
+    for K, N in ((128, 192), (96, 137)):
+        w = (rng.standard_normal((N, K)) * 0.1).astype(np.float32)
+        b = (rng.standard_normal((N,)) * 0.05).astype(np.float32)
+        lin_ref = Linear(K, N, bias=True, quant_tier="bf16")
+        lin_i8 = Linear(K, N, bias=True, quant_tier="dense")
+        lin_ref.bind(be, "bf16", weights={"l.weight": w, "l.bias": b}, prefix="l")
+        lin_i8.bind(be, "int8", weights={"l.weight": w, "l.bias": b}, prefix="l")
+        for m in (1, 17, 77):
+            x_np = (rng.standard_normal((1, m, K)) * 0.5).astype(np.float32)
+            x_dev = be.to_device(x_np, "bf16")
+            y_ref = be.to_numpy_f32(lin_ref(x_dev))
+            y_i8 = be.to_numpy_f32(lin_i8(x_dev))
+            err = float(np.max(np.abs(y_ref - y_i8)))
+            assert err < 5e-2, f"INT8 Linear drift (M={m}, K={K}, N={N}): {err}"
+
+    D, H_exp, E = 128, 96, 8
+    moe_weights = {
+        "m.router.weight": (rng.standard_normal((E, D)) * 0.2).astype(np.float32),
+        "m.gate_weight": (rng.standard_normal((E, H_exp, D)) * 0.1).astype(np.float32),
+        "m.up_weight": (rng.standard_normal((E, H_exp, D)) * 0.1).astype(np.float32),
+        "m.down_weight": (rng.standard_normal((E, D, H_exp)) * 0.1).astype(np.float32),
+    }
+    moe_ref = MoE(D, H_exp, num_experts=E, top_k=2)
+    moe_i8 = MoE(D, H_exp, num_experts=E, top_k=2)
+    moe_ref.bind(be, "bf16", weights=moe_weights, prefix="m")
+    moe_i8.bind(be, "int8", weights=moe_weights, prefix="m")
+    for m in (1, 24):
+        x_np = (rng.standard_normal((1, m, D)) * 0.5).astype(np.float32)
+        x_dev = be.to_device(x_np, "bf16")
+        y_ref = be.to_numpy_f32(moe_ref(x_dev))
+        y_i8 = be.to_numpy_f32(moe_i8(x_dev))
+        err = float(np.max(np.abs(y_ref - y_i8)))
+        assert err < 5e-2, f"INT8 MoE drift (M={m}): {err}"
+    print("[PASS] Fused INT8 Linear (GEMV + WMMA) & MoE (unsorted + sorted WMMA) intrinsics verified!")
+
+
 def run_verification(backend: str = "auto", precision: str = "auto") -> None:
     print(f"=== DuplexRT End-to-End Verification (backend={backend}, precision={precision}) ===")
     verify_multi_session_isolation(backend, precision)
@@ -425,13 +468,14 @@ def run_verification(backend: str = "auto", precision: str = "auto") -> None:
     verify_exact_barge_in_rollback(backend, precision)
     verify_output_stream_subscription_and_watermark(backend, precision)
     verify_logical_tile_anchoring_and_3axis_mrope(backend, precision)
+    verify_fused_int8_linear_and_moe(backend)
     print("=== ALL END-TO-END CHECKS PASSED ===")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--backend", default="auto", choices=["auto", "metal", "cuda"])
-    parser.add_argument("--precision", default="auto", choices=["auto", "bf16", "int4", "mxfp4", "fp8"])
+    parser.add_argument("--precision", default="auto", choices=["auto", "bf16", "int4", "int8", "mxfp4", "fp8"])
     args = parser.parse_args(list(argv) if argv is not None else None)
     run_verification(args.backend, args.precision)
 

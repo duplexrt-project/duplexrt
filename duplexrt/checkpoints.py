@@ -92,6 +92,27 @@ def _pread_exact(fd: int, length: int, offset: int) -> bytes:
     return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
 
+_HAS_POSIX_FADVISE_DONTNEED = hasattr(os, "posix_fadvise") and hasattr(
+    os, "POSIX_FADV_DONTNEED"
+)
+_FADVISE_MIN_SINGLE_BYTES = 1 * 1024 * 1024
+_FADVISE_MIN_STACK_SLICE_BYTES = 64 * 1024
+
+
+def _drop_file_page_cache(
+    fd: int, offset: int, byte_len: int, *, min_bytes: int = _FADVISE_MIN_SINGLE_BYTES
+) -> None:
+    """Advises POSIX kernels to evict streamed safetensors pages after staging."""
+    if not _HAS_POSIX_FADVISE_DONTNEED or fd < 0:
+        return
+    if byte_len != 0 and byte_len < min_bytes:
+        return
+    try:
+        os.posix_fadvise(fd, offset, byte_len, os.POSIX_FADV_DONTNEED)  # type: ignore[attr-defined]
+    except OSError:
+        pass
+
+
 def _pread_single_into(fd: int, file_offset: int, byte_len: int, dst_u8: np.ndarray) -> None:
     if byte_len <= 0:
         return
@@ -99,6 +120,7 @@ def _pread_single_into(fd: int, file_offset: int, byte_len: int, dst_u8: np.ndar
     stripe_threshold = 8 * 1024 * 1024
     if byte_len <= stripe_threshold:
         c_ext.pread_batch([fd], [file_offset], [byte_len], dst_u8, [0], 1)
+        _drop_file_page_cache(fd, file_offset, byte_len)
         return
     num_stripes = min(8, (byte_len + (4 * 1024 * 1024) - 1) // (4 * 1024 * 1024))
     chunk = (byte_len + num_stripes - 1) // num_stripes
@@ -116,6 +138,7 @@ def _pread_single_into(fd: int, file_offset: int, byte_len: int, dst_u8: np.ndar
         lens.append(ln)
         d_offs.append(lo)
     c_ext.pread_batch(fds, f_offs, lens, dst_u8, d_offs, len(fds))
+    _drop_file_page_cache(fd, file_offset, byte_len)
 
 
 class _SafetensorsShard:
@@ -216,6 +239,7 @@ class _SafetensorsShard:
 
     def close(self) -> None:
         if getattr(self, "_file", None) is not None:
+            _drop_file_page_cache(getattr(self, "_fd", -1), 0, 0)
             self._file.close()
             self._file = None  # type: ignore[assignment]
             self._fd = -1
@@ -648,6 +672,11 @@ class SafetensorsArchive(Mapping[str, np.ndarray]):
             _get_c_ext().pread_batch(
                 fds, f_offs, lens, out.reshape(-1).view(np.uint8), d_offs, 8
             )
+            if len(fds) * elem_bytes >= _FADVISE_MIN_SINGLE_BYTES:
+                for fd_i, off_i, len_i in zip(fds, f_offs, lens):
+                    _drop_file_page_cache(
+                        fd_i, off_i, len_i, min_bytes=_FADVISE_MIN_STACK_SLICE_BYTES
+                    )
             if first_dt in ("BF16", "F32") and sys.byteorder != "little":
                 out.byteswap(inplace=True)
         return out, first_dt

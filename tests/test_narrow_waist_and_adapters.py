@@ -1041,6 +1041,206 @@ def test_adaptive_kv_growth_splitkv_and_slice_coalescing() -> None:
     eng_ds.close()
 
 
+def test_fused_int8_kernels_and_streaming_fadvise() -> None:
+    import duplexrt.checkpoints as ckpt_mod
+    from duplexrt.backends import create_backend
+    from duplexrt.nn.layers import Embedding, Linear, resolve_layer_precision
+
+    rng = np.random.default_rng(870)
+
+    # 1. Ampere SM80..SM87 & Ada/Hopper SM89+ dense-tier resolution contract (pure CPU)
+    class _MockSm87Backend:
+        name = "cuda"
+        supports_fp8 = False
+
+    assert resolve_layer_precision(_MockSm87Backend(), "int4", "primary", in_features=2048, out_features=768) == "int4"  # type: ignore[arg-type]
+    assert resolve_layer_precision(_MockSm87Backend(), "int4", "dense", in_features=2048, out_features=151936) == "int8"  # type: ignore[arg-type]
+    assert resolve_layer_precision(_MockSm87Backend(), "int8", "primary", in_features=2048, out_features=768) == "int8"  # type: ignore[arg-type]
+    assert resolve_layer_precision(_MockSm87Backend(), "int8", "dense", in_features=2048, out_features=151936) == "int8"  # type: ignore[arg-type]
+    assert resolve_layer_precision(_MockSm87Backend(), "int8", "bf16", in_features=2048, out_features=2048) == "bf16"  # type: ignore[arg-type]
+
+    class _MockSm89Backend:
+        name = "cuda"
+        supports_fp8 = True
+
+    assert resolve_layer_precision(_MockSm89Backend(), "int8", "dense", in_features=2048, out_features=151936) == "int8"  # type: ignore[arg-type]
+    assert resolve_layer_precision(_MockSm89Backend(), "int4", "dense", in_features=2048, out_features=151936) == "fp8"  # type: ignore[arg-type]
+
+    # 2. Streaming safetensors POSIX page-cache eviction hook (`_drop_file_page_cache`, pure CPU)
+    with tempfile.TemporaryDirectory() as td:
+        st_path = Path(td) / "test.safetensors"
+        big_arr = rng.integers(0, 1000, size=(512, 1024), dtype=np.uint16)  # 1.0 MiB BF16
+        e0 = rng.integers(0, 1000, size=(256, 512), dtype=np.uint16)  # 256 KiB BF16 x 4 = 1.0 MiB stacked
+        tensors_raw = [
+            ("big", big_arr.tobytes(), [512, 1024]),
+            *[(f"exp.{i}", e0.tobytes(), [256, 512]) for i in range(4)],
+        ]
+        hdr = {}
+        cur = 0
+        payloads = []
+        for name, bts, shp in tensors_raw:
+            hdr[name] = {"dtype": "BF16", "shape": shp, "data_offsets": [cur, cur + len(bts)]}
+            payloads.append(bts)
+            cur += len(bts)
+        hdr_bytes = json.dumps(hdr).encode("utf-8")
+        with open(st_path, "wb") as f:
+            f.write(struct.pack("<Q", len(hdr_bytes)))
+            f.write(hdr_bytes)
+            for p in payloads:
+                f.write(p)
+
+        calls = []
+        orig_drop = ckpt_mod._drop_file_page_cache
+
+        def _spy_drop(
+            fd: int,
+            offset: int,
+            byte_len: int,
+            *,
+            min_bytes: int = ckpt_mod._FADVISE_MIN_SINGLE_BYTES,
+        ) -> None:
+            calls.append((fd, offset, byte_len, min_bytes))
+            orig_drop(fd, offset, byte_len, min_bytes=min_bytes)
+
+        ckpt_mod._drop_file_page_cache = _spy_drop  # type: ignore[assignment]
+        try:
+            arch = SafetensorsArchive(st_path)
+            got_big = arch.get_raw("big")
+            assert got_big.shape == (512, 1024) and np.array_equal(got_big, big_arr)
+            got_stk = arch.stack_raw([f"exp.{i}" for i in range(4)])
+            assert got_stk.shape == (4, 256, 512)
+            arch.close()
+        finally:
+            ckpt_mod._drop_file_page_cache = orig_drop  # type: ignore[assignment]
+
+        # 1 single-tensor >=1MiB read + 4 stacked slices + 1 shard close (byte_len == 0)
+        assert any(c[2] == 1024 * 1024 for c in calls), f"Missing single-tensor fadvise call: {calls}"
+        assert sum(1 for c in calls if c[2] == 256 * 512 * 2) == 4, f"Missing stacked-slice fadvise calls: {calls}"
+        assert any(c[2] == 0 for c in calls), f"Missing whole-shard close fadvise call: {calls}"
+
+    if _skip_without_hardware_gpu():
+        return
+    be = create_backend("auto")
+
+    # 3. On-the-fly INT8 Linear (aligned & unaligned N/K across GEMV M=1,2, M32 WMMA M=17, M64 WMMA M=77)
+    for K, N in ((128, 256), (96, 137)):
+        w = (rng.standard_normal((N, K)) * 0.12).astype(np.float32)
+        b = (rng.standard_normal((N,)) * 0.03).astype(np.float32)
+        lin_bf16 = Linear(K, N, bias=True, quant_tier="bf16")
+        lin_i8 = Linear(K, N, bias=True, quant_tier="dense")
+        lin_bf16.bind(be, "bf16", weights={"p.weight": w, "p.bias": b}, prefix="p")
+        lin_i8.bind(be, "int8", weights={"p.weight": w, "p.bias": b}, prefix="p")
+        for m in (1, 2, 17, 64, 77):
+            x_np = (rng.standard_normal((1, m, K)) * 0.5).astype(np.float32)
+            x_dev = be.to_device(x_np, "bf16")
+            ref = be.to_numpy_f32(lin_bf16(x_dev))
+            got = be.to_numpy_f32(lin_i8(x_dev))
+            assert float(np.max(np.abs(ref - got))) < 5e-2
+
+    # 4. Pre-quantized INT8 Linear: signed int8, unsigned uint8 (zp=128 & asymmetric qzeros), and groupwise qbiases
+    K_pq, N_pq, gs_pq = 128, 96, 32
+    ng_pq = K_pq // gs_pq
+    qw_u8 = rng.integers(0, 256, size=(N_pq, K_pq), dtype=np.uint8)
+    sc_pq = rng.uniform(0.0005, 0.002, size=(N_pq, ng_pq)).astype(np.float32)
+    zr_pq = rng.integers(90, 150, size=(N_pq, ng_pq)).astype(np.float32)
+    w_exact = ((qw_u8.reshape(N_pq, ng_pq, gs_pq).astype(np.float32) - zr_pq[:, :, None]) * sc_pq[:, :, None]).reshape(
+        N_pq, K_pq
+    )
+    h_asym = be.prepare_prequantized_linear(
+        qw_u8, sc_pq, in_features=K_pq, out_features=N_pq, qzeros=zr_pq
+    )
+    h_ref = be.prepare_linear_weight(w_exact, precision="bf16")
+    for m in (1, 19, 65):
+        x_dev = be.to_device((rng.standard_normal((m, K_pq)) * 0.4).astype(np.float32), "bf16")
+        diff = float(
+            np.max(
+                np.abs(
+                    be.to_numpy_f32(be.quantized_linear(x_dev, h_asym))
+                    - be.to_numpy_f32(be.quantized_linear(x_dev, h_ref))
+                )
+            )
+        )
+        assert diff < 4e-2, f"Asymmetric groupwise INT8 prequantized drift at M={m}: {diff}"
+
+    # 5. INT8 Embedding & MoE (on-the-fly + pre-quantized groupwise across unsorted M=1 & sorted M=24)
+    emb_w = (rng.standard_normal((512, 128)) * 0.2).astype(np.float32)
+    emb_ref = Embedding(512, 128, quant_tier="bf16")
+    emb_i8 = Embedding(512, 128, quant_tier="dense")
+    emb_ref.bind(be, "bf16", weights={"e.weight": emb_w}, prefix="e")
+    emb_i8.bind(be, "int8", weights={"e.weight": emb_w}, prefix="e")
+    ids_dev = be.int32_tensor(np.array([[3, 19, 257, 511]], dtype=np.int32))
+    assert float(np.max(np.abs(be.to_numpy_f32(emb_ref(ids_dev)) - be.to_numpy_f32(emb_i8(ids_dev))))) < 1e-2
+
+    D_m, H_m, E_m = 128, 96, 8
+    g_u8 = rng.integers(0, 256, size=(E_m, H_m, D_m), dtype=np.uint8)
+    u_u8 = rng.integers(0, 256, size=(E_m, H_m, D_m), dtype=np.uint8)
+    d_u8 = rng.integers(0, 256, size=(E_m, D_m, H_m), dtype=np.uint8)
+    g_sc = rng.uniform(0.0005, 0.0015, size=(E_m, H_m, D_m // 32)).astype(np.float32)
+    u_sc = rng.uniform(0.0005, 0.0015, size=(E_m, H_m, D_m // 32)).astype(np.float32)
+    d_sc = rng.uniform(0.0005, 0.0015, size=(E_m, D_m, H_m // 32)).astype(np.float32)
+    g_bi = (-120.0 * g_sc).astype(np.float32)
+    u_bi = (-132.0 * u_sc).astype(np.float32)
+    d_bi = (-128.0 * d_sc).astype(np.float32)
+
+    def _deq_np(q3: np.ndarray, s3: np.ndarray, b3: np.ndarray) -> np.ndarray:
+        e0, r0, c0 = q3.shape
+        ng0 = s3.shape[-1]
+        return (q3.reshape(e0, r0, ng0, c0 // ng0).astype(np.float32) * s3[..., None] + b3[..., None]).reshape(
+            e0, r0, c0
+        )
+
+    h_moe_pq = be.prepare_prequantized_moe_experts(
+        g_u8, g_sc, u_u8, u_sc, d_u8, d_sc,
+        num_experts=E_m, dim=D_m, expert_hidden_dim=H_m,
+        gate_biases=g_bi, up_biases=u_bi, down_biases=d_bi,
+    )
+    h_moe_ref = be.prepare_moe_experts(
+        _deq_np(g_u8, g_sc, g_bi), _deq_np(u_u8, u_sc, u_bi), _deq_np(d_u8, d_sc, d_bi), precision="bf16"
+    )
+    h_rtr = be.prepare_linear_weight((rng.standard_normal((E_m, D_m)) * 0.2).astype(np.float32), precision="bf16")
+    for m in (1, 3, 24):
+        x_m = be.to_device((rng.standard_normal((m, D_m)) * 0.5).astype(np.float32), "bf16")
+        diff_m = float(
+            np.max(
+                np.abs(
+                    be.to_numpy_f32(be.moe_grouped_gemm(x_m, h_rtr, h_moe_pq, top_k=2))
+                    - be.to_numpy_f32(be.moe_grouped_gemm(x_m, h_rtr, h_moe_ref, top_k=2))
+                )
+            )
+        )
+        assert diff_m < 5e-2, f"Pre-quantized groupwise INT8 MoE drift at M={m}: {diff_m}"
+
+    # 6. Engine `--quantization 8bit` end-to-end execution
+    cfg8 = drt.models.SyncDuplexOmniConfig(dim=64, depth_dim=32, num_layers=1, page_size=8, max_pages=64)
+    eng8 = drt.Engine(drt.models.SynchronousFullDuplexOmni(cfg8), backend="auto", quantization="8bit", seed=5)
+    assert eng8.precision == "int8"
+    eng8.open_session(1)
+    eng8.push_input(1, "audio_in", rng.standard_normal((2, cfg8.audio_channels)).astype(np.float32), num_tokens=2, t_obs_ns=1_000_000)
+    eng8.drain(now_ns=1_000_000)
+    assert eng8.pop_output(1, "audio_out") is not None
+    eng8.close()
+
+    # 7. CUDA zero-expansion VRAM check (no full-matrix BF16 dequant allocation during INT8 quantized_linear)
+    if be.name == "cuda":
+        import torch
+
+        assert not hasattr(be, "_dequant_cuda_int8_2d")
+        h_big = be.prepare_linear_weight(
+            (rng.standard_normal((16384, 2048)) * 0.02).astype(np.float32), precision="int8"
+        )
+        x_one = be.to_device(rng.standard_normal((1, 2048)).astype(np.float32), "bf16")
+        _ = be.quantized_linear(x_one, h_big)
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        base_alloc = torch.cuda.memory_allocated()
+        y_one = be.quantized_linear(x_one, h_big)
+        torch.cuda.synchronize()
+        peak_delta = torch.cuda.max_memory_allocated() - base_alloc
+        # Full-matrix BF16 dequantization of [16384, 2048] would allocate 67.1 MB; fused GEMV allocates only y_one (32 KB).
+        assert peak_delta < 2 * 1024 * 1024, f"Unexpected INT8 temporary VRAM spike: {peak_delta} bytes"
+        del y_one, h_big
+
+
 if __name__ == "__main__":
     test_cpp_paged_kv_and_recurrent_snapshot_arenas()
     test_qwen35_hybrid_dense_and_moe_lifecycle_and_barge_in()
@@ -1048,4 +1248,5 @@ if __name__ == "__main__":
     test_metadata_slot_ring_wrap_and_exception_fencing()
     test_kv_fence_memory_and_dense_per_channel_precision()
     test_adaptive_kv_growth_splitkv_and_slice_coalescing()
+    test_fused_int8_kernels_and_streaming_fadvise()
     print("[PASS] All narrow-waist & registered adapter tests passed!")

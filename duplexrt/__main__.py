@@ -163,11 +163,11 @@ def _main_inner() -> None:
         help="Run ~1s GPU kernel and state-rollback verification (zero model download)",
     )
     ver_p.add_argument("--backend", default="auto", choices=["auto", "metal", "cuda"])
-    ver_p.add_argument("--precision", default="auto", choices=["auto", "bf16", "int4", "mxfp4", "fp8"])
+    ver_p.add_argument("--precision", default="auto", choices=["auto", "bf16", "int4", "int8", "mxfp4", "fp8"])
 
     ben_p = sub.add_parser("bench", help="Run real-time streaming memory, jitter, latency, and rollback benchmarks")
     ben_p.add_argument("--backend", default="auto", choices=["auto", "metal", "cuda"])
-    ben_p.add_argument("--quant", default="auto", choices=["auto", "mxfp4", "int4", "fp8"])
+    ben_p.add_argument("--quant", default="auto", choices=["auto", "mxfp4", "int4", "int8", "fp8"])
     ben_p.add_argument(
         "--suite",
         default="all",

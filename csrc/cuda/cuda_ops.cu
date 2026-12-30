@@ -1033,6 +1033,39 @@ __device__ __forceinline__ float dot16_fp8_vec128(
          (x1[4] * p6.x + x1[5] * p6.y) + (x1[6] * p7.x + x1[7] * p7.y);
 }
 
+__device__ __forceinline__ void unpack_int8x4_f32(uint32_t word, float out[4]) {
+  out[0] = static_cast<float>(static_cast<int8_t>(word & 0xFFu));
+  out[1] = static_cast<float>(static_cast<int8_t>((word >> 8) & 0xFFu));
+  out[2] = static_cast<float>(static_cast<int8_t>((word >> 16) & 0xFFu));
+  out[3] = static_cast<float>(static_cast<int8_t>((word >> 24) & 0xFFu));
+}
+
+template <typename scalar_t, bool HasQBias>
+__device__ __forceinline__ float dot16_int8_vec128(
+    uint4 qw_vec, const scalar_t* x_ptr16, float sc, float qbi) {
+  float x0[8], x1[8];
+  load_f32_8<scalar_t>(x_ptr16, x0);
+  load_f32_8<scalar_t>(x_ptr16 + 8, x1);
+  float q0[4], q1[4], q2[4], q3[4];
+  unpack_int8x4_f32(qw_vec.x, q0);
+  unpack_int8x4_f32(qw_vec.y, q1);
+  unpack_int8x4_f32(qw_vec.z, q2);
+  unpack_int8x4_f32(qw_vec.w, q3);
+  const float raw_dot =
+      (x0[0] * q0[0] + x0[1] * q0[1] + x0[2] * q0[2] + x0[3] * q0[3]) +
+      (x0[4] * q1[0] + x0[5] * q1[1] + x0[6] * q1[2] + x0[7] * q1[3]) +
+      (x1[0] * q2[0] + x1[1] * q2[1] + x1[2] * q2[2] + x1[3] * q2[3]) +
+      (x1[4] * q3[0] + x1[5] * q3[1] + x1[6] * q3[2] + x1[7] * q3[3]);
+  if constexpr (HasQBias) {
+    const float x_sum =
+        (x0[0] + x0[1] + x0[2] + x0[3]) + (x0[4] + x0[5] + x0[6] + x0[7]) +
+        (x1[0] + x1[1] + x1[2] + x1[3]) + (x1[4] + x1[5] + x1[6] + x1[7]);
+    return fmaf(raw_dot, sc, x_sum * qbi);
+  } else {
+    return raw_dot * sc;
+  }
+}
+
 template <typename scalar_t, typename zero_t>
 __global__ void int4_groupwise_gemm_kernel(
     const scalar_t* __restrict__ x,
@@ -1123,6 +1156,77 @@ __global__ void fp8_gemv_direct_kernel(
     }
   }
   acc = warp_reduce_sum(acc) * w_scale[n];
+  if (lane == 0) {
+    if (has_bias) acc += to_f32(bias[n]);
+    out[static_cast<int64_t>(m) * N + n] = from_f32<scalar_t>(acc);
+  }
+}
+
+template <typename scalar_t, bool HasQBias>
+__global__ void int8_groupwise_gemv_kernel(
+    const scalar_t* __restrict__ x,
+    const int8_t* __restrict__ qweight_i8,
+    const float* __restrict__ scales,
+    const float* __restrict__ qbiases,
+    const scalar_t* __restrict__ bias,
+    bool has_bias,
+    scalar_t* __restrict__ out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t group_size) {
+  const int32_t warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t m = blockIdx.y;
+  if (m >= M || warp_id >= N) return;
+
+  const int32_t n = warp_id;
+  const int32_t num_groups = K / group_size;
+  const scalar_t* x_row = x + static_cast<int64_t>(m) * K;
+  const int8_t* w_row = qweight_i8 + static_cast<int64_t>(n) * K;
+  const float* sc_row = scales + static_cast<int64_t>(n) * num_groups;
+  const float* qbi_row = HasQBias ? (qbiases + static_cast<int64_t>(n) * num_groups) : nullptr;
+
+  float acc = 0.0f;
+  if constexpr (!HasQBias) {
+    if (num_groups == 1) {
+      if ((K & 15) == 0 && is_aligned16(w_row) && is_aligned16(x_row)) {
+        const int32_t num_vec = K >> 4;
+        const uint4* w_vec = reinterpret_cast<const uint4*>(w_row);
+        for (int32_t v_idx = lane; v_idx < num_vec; v_idx += 32) {
+          acc += dot16_int8_vec128<scalar_t, false>(w_vec[v_idx], x_row + (v_idx << 4), 1.0f, 0.0f);
+        }
+      } else {
+        for (int32_t k = lane; k < K; k += 32) {
+          acc += to_f32(x_row[k]) * static_cast<float>(w_row[k]);
+        }
+      }
+      acc = warp_reduce_sum(acc) * sc_row[0];
+      if (lane == 0) {
+        if (has_bias) acc += to_f32(bias[n]);
+        out[static_cast<int64_t>(m) * N + n] = from_f32<scalar_t>(acc);
+      }
+      return;
+    }
+  }
+
+  if ((K & 15) == 0 && (group_size & 15) == 0 && is_aligned16(w_row) && is_aligned16(x_row)) {
+    const int32_t num_vec = K >> 4;
+    const uint4* w_vec = reinterpret_cast<const uint4*>(w_row);
+    for (int32_t v_idx = lane; v_idx < num_vec; v_idx += 32) {
+      const int32_t k0 = v_idx << 4;
+      const int32_t g = k0 / group_size;
+      acc += dot16_int8_vec128<scalar_t, HasQBias>(
+          w_vec[v_idx], x_row + k0, sc_row[g], HasQBias ? qbi_row[g] : 0.0f);
+    }
+  } else {
+    for (int32_t k = lane; k < K; k += 32) {
+      const int32_t g = k / group_size;
+      const float wv = fmaf(static_cast<float>(w_row[k]), sc_row[g], HasQBias ? qbi_row[g] : 0.0f);
+      acc += to_f32(x_row[k]) * wv;
+    }
+  }
+  acc = warp_reduce_sum(acc);
   if (lane == 0) {
     if (has_bias) acc += to_f32(bias[n]);
     out[static_cast<int64_t>(m) * N + n] = from_f32<scalar_t>(acc);
@@ -1630,6 +1734,321 @@ __global__ void fp8_tiled_wmma_bf16_kernel(
 #endif
 }
 
+// Asynchronous cp.async double-buffered INT8 W8A16 BF16 Tensor Core GEMM for 2 < M <= 32
+// (lossless int8->bf16 register unpacking with FP32 epilogue scaling for per-channel weights).
+template <bool PerChannelFast, bool HasQBias>
+__global__ void int8_tiled_wmma_m32_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const int8_t* __restrict__ qweight_i8,
+    const float* __restrict__ scales,
+    const float* __restrict__ qbiases,
+    const __nv_bfloat16* __restrict__ bias,
+    bool has_bias,
+    __nv_bfloat16* __restrict__ out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t group_size) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  using namespace nvcuda;
+  __shared__ SmemAsyncFp8M32GemmTile smem;
+
+  const uint8_t* qweight_u8 = reinterpret_cast<const uint8_t*>(qweight_i8);
+  const int32_t tid = threadIdx.x;
+  const int32_t warp_id = tid >> 5;
+  const int32_t warp_m = (warp_id >> 2) * 16;
+  const int32_t warp_n = (warp_id & 3) * 16;
+  const int32_t block_m = blockIdx.y * 32;
+  const int32_t block_n = blockIdx.x * 64;
+
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+  wmma::fill_fragment(acc, 0.0f);
+
+  const int32_t num_groups = K / group_size;
+  const int32_t q_r = tid >> 2;
+  const int32_t q_c0 = (tid & 3) * 16;
+  const int32_t gn = block_n + q_r;
+  const int32_t num_k_tiles = (K + 63) / 64;
+
+  if (num_k_tiles > 0) {
+    stage_fp8_m32_tile_async(smem, 0, 0, x, qweight_u8, block_m, block_n, tid, M, N, K);
+  }
+
+  for (int32_t tile_idx = 0; tile_idx < num_k_tiles; ++tile_idx) {
+    const int32_t cur_stage = tile_idx & 1;
+    const int32_t k_tile = tile_idx * 64;
+    if (tile_idx + 1 < num_k_tiles) {
+      stage_fp8_m32_tile_async(
+          smem, (tile_idx + 1) & 1, (tile_idx + 1) * 64, x, qweight_u8, block_m, block_n, tid, M, N, K);
+      __pipeline_wait_prior(1);
+    } else {
+      __pipeline_wait_prior(0);
+    }
+    __syncthreads();
+
+    if (gn < N) {
+      const uint4 pk16 = *reinterpret_cast<const uint4*>(&smem.pipe.Q[cur_stage][q_r][q_c0]);
+      const uint32_t words[4] = {pk16.x, pk16.y, pk16.z, pk16.w};
+      const int32_t gq_k0 = k_tile + q_c0;
+      if constexpr (PerChannelFast) {
+        if ((gq_k0 + 15) < K) {
+          #pragma unroll
+          for (int w = 0; w < 4; ++w) {
+            float q4[4];
+            unpack_int8x4_f32(words[w], q4);
+            *reinterpret_cast<__nv_bfloat162*>(&smem.pipe.B[q_r][q_c0 + w * 4]) =
+                __floats2bfloat162_rn(q4[0], q4[1]);
+            *reinterpret_cast<__nv_bfloat162*>(&smem.pipe.B[q_r][q_c0 + w * 4 + 2]) =
+                __floats2bfloat162_rn(q4[2], q4[3]);
+          }
+        } else {
+          #pragma unroll
+          for (int w = 0; w < 4; ++w) {
+            const int32_t kc0 = gq_k0 + w * 4;
+            float q4[4];
+            unpack_int8x4_f32(words[w], q4);
+            *reinterpret_cast<__nv_bfloat162*>(&smem.pipe.B[q_r][q_c0 + w * 4]) =
+                __floats2bfloat162_rn((kc0 < K) ? q4[0] : 0.0f, ((kc0 + 1) < K) ? q4[1] : 0.0f);
+            *reinterpret_cast<__nv_bfloat162*>(&smem.pipe.B[q_r][q_c0 + w * 4 + 2]) =
+                __floats2bfloat162_rn(((kc0 + 2) < K) ? q4[2] : 0.0f, ((kc0 + 3) < K) ? q4[3] : 0.0f);
+          }
+        }
+      } else {
+        const float* sc_row = scales + static_cast<int64_t>(gn) * num_groups;
+        const float* qbi_row = HasQBias ? (qbiases + static_cast<int64_t>(gn) * num_groups) : nullptr;
+        if ((gq_k0 + 15) < K && (group_size & 15) == 0) {
+          const int32_t grp = gq_k0 / group_size;
+          const float sc = sc_row[grp];
+          const float qbi = HasQBias ? qbi_row[grp] : 0.0f;
+          #pragma unroll
+          for (int w = 0; w < 4; ++w) {
+            float q4[4];
+            unpack_int8x4_f32(words[w], q4);
+            *reinterpret_cast<__nv_bfloat162*>(&smem.pipe.B[q_r][q_c0 + w * 4]) =
+                __floats2bfloat162_rn(fmaf(q4[0], sc, qbi), fmaf(q4[1], sc, qbi));
+            *reinterpret_cast<__nv_bfloat162*>(&smem.pipe.B[q_r][q_c0 + w * 4 + 2]) =
+                __floats2bfloat162_rn(fmaf(q4[2], sc, qbi), fmaf(q4[3], sc, qbi));
+          }
+        } else {
+          #pragma unroll
+          for (int w = 0; w < 4; ++w) {
+            float q4[4];
+            unpack_int8x4_f32(words[w], q4);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              const int32_t kc = gq_k0 + w * 4 + j;
+              if (kc < K) {
+                const int32_t grp = kc / group_size;
+                smem.pipe.B[q_r][q_c0 + w * 4 + j] = __float2bfloat16(
+                    fmaf(q4[j], sc_row[grp], HasQBias ? qbi_row[grp] : 0.0f));
+              } else {
+                smem.pipe.B[q_r][q_c0 + w * 4 + j] = __float2bfloat16(0.0f);
+              }
+            }
+          }
+        }
+      }
+    } else {
+      #pragma unroll
+      for (int i = 0; i < 16; i += 2) {
+        *reinterpret_cast<__nv_bfloat162*>(&smem.pipe.B[q_r][q_c0 + i]) =
+            __floats2bfloat162_rn(0.0f, 0.0f);
+      }
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int k_sub = 0; k_sub < 64; k_sub += 16) {
+      wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a_frag;
+      wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b_frag;
+      wmma::load_matrix_sync(a_frag, &smem.pipe.A[cur_stage][warp_m][k_sub], 72);
+      wmma::load_matrix_sync(b_frag, &smem.pipe.B[warp_n][k_sub], 72);
+      wmma::mma_sync(acc, a_frag, b_frag, acc);
+    }
+    __syncthreads();
+  }
+
+  wmma::store_matrix_sync(&smem.C[warp_m][warp_n], acc, 68, wmma::mem_row_major);
+  __syncthreads();
+
+  for (int32_t idx = tid; idx < 32 * 64; idx += 256) {
+    const int32_t lm = idx >> 6;
+    const int32_t ln = idx & 63;
+    const int32_t gm = block_m + lm;
+    const int32_t gn_out = block_n + ln;
+    if (gm < M && gn_out < N) {
+      float val = PerChannelFast ? (smem.C[lm][ln] * scales[gn_out]) : smem.C[lm][ln];
+      if (has_bias) val += __bfloat162float(bias[gn_out]);
+      out[static_cast<int64_t>(gm) * N + gn_out] = __float2bfloat16(val);
+    }
+  }
+#else
+  __trap();
+#endif
+}
+
+// Asynchronous cp.async double-buffered INT8 W8A16 BF16 Tensor Core GEMM for M > 32.
+template <bool PerChannelFast, bool HasQBias>
+__global__ void int8_tiled_wmma_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const int8_t* __restrict__ qweight_i8,
+    const float* __restrict__ scales,
+    const float* __restrict__ qbiases,
+    const __nv_bfloat16* __restrict__ bias,
+    bool has_bias,
+    __nv_bfloat16* __restrict__ out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t group_size) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  using namespace nvcuda;
+  __shared__ SmemAsyncFp8GemmTile smem;
+
+  const uint8_t* qweight_u8 = reinterpret_cast<const uint8_t*>(qweight_i8);
+  const int32_t tid = threadIdx.x;
+  const int32_t warp_id = tid >> 5;
+  const int32_t warp_m = (warp_id >> 2) * 32;
+  const int32_t warp_n = (warp_id & 3) * 16;
+  const int32_t block_m = blockIdx.y * 64;
+  const int32_t block_n = blockIdx.x * 64;
+
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
+  wmma::fill_fragment(acc[0], 0.0f);
+  wmma::fill_fragment(acc[1], 0.0f);
+
+  const int32_t num_groups = K / group_size;
+  const int32_t load_r = tid >> 2;
+  const int32_t load_c0 = (tid & 3) * 8;
+  const int32_t gn = block_n + load_r;
+  const int32_t num_k_tiles = (K + 31) / 32;
+
+  if (num_k_tiles > 0) {
+    stage_fp8_tile_async(smem, 0, 0, x, qweight_u8, block_m, block_n, load_r, load_c0, M, N, K);
+  }
+
+  for (int32_t tile_idx = 0; tile_idx < num_k_tiles; ++tile_idx) {
+    const int32_t cur_stage = tile_idx & 1;
+    const int32_t k_tile = tile_idx * 32;
+    if (tile_idx + 1 < num_k_tiles) {
+      stage_fp8_tile_async(
+          smem,
+          (tile_idx + 1) & 1,
+          (tile_idx + 1) * 32,
+          x,
+          qweight_u8,
+          block_m,
+          block_n,
+          load_r,
+          load_c0,
+          M,
+          N,
+          K);
+      __pipeline_wait_prior(1);
+    } else {
+      __pipeline_wait_prior(0);
+    }
+    __syncthreads();
+
+    if (gn < N) {
+      const uint2 pk8 =
+          *reinterpret_cast<const uint2*>(&smem.pipe.Q[cur_stage][load_r][load_c0]);
+      const int32_t gk0 = k_tile + load_c0;
+      float q_lo[4], q_hi[4];
+      unpack_int8x4_f32(pk8.x, q_lo);
+      unpack_int8x4_f32(pk8.y, q_hi);
+      if constexpr (PerChannelFast) {
+        if ((gk0 + 7) < K) {
+          *reinterpret_cast<__nv_bfloat162*>(&smem.pipe.B[load_r][load_c0]) =
+              __floats2bfloat162_rn(q_lo[0], q_lo[1]);
+          *reinterpret_cast<__nv_bfloat162*>(&smem.pipe.B[load_r][load_c0 + 2]) =
+              __floats2bfloat162_rn(q_lo[2], q_lo[3]);
+          *reinterpret_cast<__nv_bfloat162*>(&smem.pipe.B[load_r][load_c0 + 4]) =
+              __floats2bfloat162_rn(q_hi[0], q_hi[1]);
+          *reinterpret_cast<__nv_bfloat162*>(&smem.pipe.B[load_r][load_c0 + 6]) =
+              __floats2bfloat162_rn(q_hi[2], q_hi[3]);
+        } else {
+          *reinterpret_cast<__nv_bfloat162*>(&smem.pipe.B[load_r][load_c0]) =
+              __floats2bfloat162_rn((gk0 < K) ? q_lo[0] : 0.0f, ((gk0 + 1) < K) ? q_lo[1] : 0.0f);
+          *reinterpret_cast<__nv_bfloat162*>(&smem.pipe.B[load_r][load_c0 + 2]) =
+              __floats2bfloat162_rn(((gk0 + 2) < K) ? q_lo[2] : 0.0f, ((gk0 + 3) < K) ? q_lo[3] : 0.0f);
+          *reinterpret_cast<__nv_bfloat162*>(&smem.pipe.B[load_r][load_c0 + 4]) =
+              __floats2bfloat162_rn(((gk0 + 4) < K) ? q_hi[0] : 0.0f, ((gk0 + 5) < K) ? q_hi[1] : 0.0f);
+          *reinterpret_cast<__nv_bfloat162*>(&smem.pipe.B[load_r][load_c0 + 6]) =
+              __floats2bfloat162_rn(((gk0 + 6) < K) ? q_hi[2] : 0.0f, ((gk0 + 7) < K) ? q_hi[3] : 0.0f);
+        }
+      } else {
+        const float* sc_row = scales + static_cast<int64_t>(gn) * num_groups;
+        const float* qbi_row = HasQBias ? (qbiases + static_cast<int64_t>(gn) * num_groups) : nullptr;
+        if ((gk0 + 7) < K && (group_size & 7) == 0) {
+          const int32_t grp = gk0 / group_size;
+          const float sc = sc_row[grp];
+          const float qbi = HasQBias ? qbi_row[grp] : 0.0f;
+          *reinterpret_cast<__nv_bfloat162*>(&smem.pipe.B[load_r][load_c0]) =
+              __floats2bfloat162_rn(fmaf(q_lo[0], sc, qbi), fmaf(q_lo[1], sc, qbi));
+          *reinterpret_cast<__nv_bfloat162*>(&smem.pipe.B[load_r][load_c0 + 2]) =
+              __floats2bfloat162_rn(fmaf(q_lo[2], sc, qbi), fmaf(q_lo[3], sc, qbi));
+          *reinterpret_cast<__nv_bfloat162*>(&smem.pipe.B[load_r][load_c0 + 4]) =
+              __floats2bfloat162_rn(fmaf(q_hi[0], sc, qbi), fmaf(q_hi[1], sc, qbi));
+          *reinterpret_cast<__nv_bfloat162*>(&smem.pipe.B[load_r][load_c0 + 6]) =
+              __floats2bfloat162_rn(fmaf(q_hi[2], sc, qbi), fmaf(q_hi[3], sc, qbi));
+        } else {
+          const float q8[8] = {q_lo[0], q_lo[1], q_lo[2], q_lo[3], q_hi[0], q_hi[1], q_hi[2], q_hi[3]};
+          #pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            const int32_t kc = gk0 + i;
+            if (kc < K) {
+              const int32_t grp = kc / group_size;
+              smem.pipe.B[load_r][load_c0 + i] = __float2bfloat16(
+                  fmaf(q8[i], sc_row[grp], HasQBias ? qbi_row[grp] : 0.0f));
+            } else {
+              smem.pipe.B[load_r][load_c0 + i] = __float2bfloat16(0.0f);
+            }
+          }
+        }
+      }
+    } else {
+      #pragma unroll
+      for (int i = 0; i < 8; i += 2) {
+        *reinterpret_cast<__nv_bfloat162*>(&smem.pipe.B[load_r][load_c0 + i]) =
+            __floats2bfloat162_rn(0.0f, 0.0f);
+      }
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int k_sub = 0; k_sub < 32; k_sub += 16) {
+      wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a_frag[2];
+      wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b_frag;
+      wmma::load_matrix_sync(a_frag[0], &smem.pipe.A[cur_stage][warp_m][k_sub], 40);
+      wmma::load_matrix_sync(a_frag[1], &smem.pipe.A[cur_stage][warp_m + 16][k_sub], 40);
+      wmma::load_matrix_sync(b_frag, &smem.pipe.B[warp_n][k_sub], 40);
+      wmma::mma_sync(acc[0], a_frag[0], b_frag, acc[0]);
+      wmma::mma_sync(acc[1], a_frag[1], b_frag, acc[1]);
+    }
+    __syncthreads();
+  }
+
+  wmma::store_matrix_sync(&smem.C[warp_m][warp_n], acc[0], 68, wmma::mem_row_major);
+  wmma::store_matrix_sync(&smem.C[warp_m + 16][warp_n], acc[1], 68, wmma::mem_row_major);
+  __syncthreads();
+
+  for (int32_t idx = tid; idx < 64 * 64; idx += 256) {
+    const int32_t lm = idx >> 6;
+    const int32_t ln = idx & 63;
+    const int32_t gm = block_m + lm;
+    const int32_t gn_out = block_n + ln;
+    if (gm < M && gn_out < N) {
+      float val = PerChannelFast ? (smem.C[lm][ln] * scales[gn_out]) : smem.C[lm][ln];
+      if (has_bias) val += __bfloat162float(bias[gn_out]);
+      out[static_cast<int64_t>(gm) * N + gn_out] = __float2bfloat16(val);
+    }
+  }
+#else
+  __trap();
+#endif
+}
+
 __device__ __forceinline__ void stage_int4_tile_async(
     SmemAsyncInt4GemmTile& smem,
     int32_t stage,
@@ -2057,6 +2476,170 @@ __global__ void moe_fp8_down_reduce_kernel(
   }
 }
 
+template <typename scalar_t, bool HasQBias>
+__global__ void moe_int8_gate_up_kernel(
+    const scalar_t* __restrict__ x,
+    const int32_t* __restrict__ top_indices,
+    const int8_t* __restrict__ gate_i8,
+    const float* __restrict__ gate_sc,
+    const float* __restrict__ gate_bi,
+    const int8_t* __restrict__ up_i8,
+    const float* __restrict__ up_sc,
+    const float* __restrict__ up_bi,
+    float* __restrict__ inter_out,
+    int32_t M,
+    int32_t top_k,
+    int32_t H_exp,
+    int32_t D,
+    int32_t gs_in) {
+  const int32_t h = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t m = blockIdx.y;
+  const int32_t k_idx = blockIdx.z;
+  if (m >= M || k_idx >= top_k || h >= H_exp) return;
+
+  const int32_t exp_id = top_indices[m * top_k + k_idx];
+  const int32_t ng_in = D / gs_in;
+  const scalar_t* x_row = x + static_cast<int64_t>(m) * D;
+  const int64_t row_idx = static_cast<int64_t>(exp_id) * H_exp + h;
+  const int64_t w_off = row_idx * D;
+  const int64_t g_off = row_idx * ng_in;
+  const int8_t* gw = gate_i8 + w_off;
+  const int8_t* uw = up_i8 + w_off;
+  const float* gsc = gate_sc + g_off;
+  const float* usc = up_sc + g_off;
+  const float* gbi = HasQBias ? (gate_bi + g_off) : nullptr;
+  const float* ubi = HasQBias ? (up_bi + g_off) : nullptr;
+
+  float g_acc = 0.0f;
+  float u_acc = 0.0f;
+  if constexpr (!HasQBias) {
+    if (ng_in == 1) {
+      if ((D & 15) == 0 && is_aligned16(gw) && is_aligned16(uw) && is_aligned16(x_row)) {
+        const int32_t num_vec = D >> 4;
+        const uint4* gv = reinterpret_cast<const uint4*>(gw);
+        const uint4* uv = reinterpret_cast<const uint4*>(uw);
+        for (int32_t v_idx = lane; v_idx < num_vec; v_idx += 32) {
+          const scalar_t* xp = x_row + (v_idx << 4);
+          g_acc += dot16_int8_vec128<scalar_t, false>(gv[v_idx], xp, 1.0f, 0.0f);
+          u_acc += dot16_int8_vec128<scalar_t, false>(uv[v_idx], xp, 1.0f, 0.0f);
+        }
+      } else {
+        for (int32_t d = lane; d < D; d += 32) {
+          const float xv = to_f32(x_row[d]);
+          g_acc += xv * static_cast<float>(gw[d]);
+          u_acc += xv * static_cast<float>(uw[d]);
+        }
+      }
+      g_acc = warp_reduce_sum(g_acc) * gsc[0];
+      u_acc = warp_reduce_sum(u_acc) * usc[0];
+      if (lane == 0) {
+        const float silu_g = g_acc / (1.0f + __expf(-g_acc));
+        inter_out[(static_cast<int64_t>(m) * top_k + k_idx) * H_exp + h] = silu_g * u_acc;
+      }
+      return;
+    }
+  }
+
+  if ((D & 15) == 0 && (gs_in & 15) == 0 && is_aligned16(gw) && is_aligned16(uw) && is_aligned16(x_row)) {
+    const int32_t num_vec = D >> 4;
+    const uint4* gv = reinterpret_cast<const uint4*>(gw);
+    const uint4* uv = reinterpret_cast<const uint4*>(uw);
+    for (int32_t v_idx = lane; v_idx < num_vec; v_idx += 32) {
+      const int32_t d0 = v_idx << 4;
+      const int32_t grp = d0 / gs_in;
+      g_acc += dot16_int8_vec128<scalar_t, HasQBias>(
+          gv[v_idx], x_row + d0, gsc[grp], HasQBias ? gbi[grp] : 0.0f);
+      u_acc += dot16_int8_vec128<scalar_t, HasQBias>(
+          uv[v_idx], x_row + d0, usc[grp], HasQBias ? ubi[grp] : 0.0f);
+    }
+  } else {
+    for (int32_t d = lane; d < D; d += 32) {
+      const int32_t grp = d / gs_in;
+      const float xv = to_f32(x_row[d]);
+      g_acc += xv * fmaf(static_cast<float>(gw[d]), gsc[grp], HasQBias ? gbi[grp] : 0.0f);
+      u_acc += xv * fmaf(static_cast<float>(uw[d]), usc[grp], HasQBias ? ubi[grp] : 0.0f);
+    }
+  }
+  g_acc = warp_reduce_sum(g_acc);
+  u_acc = warp_reduce_sum(u_acc);
+  if (lane == 0) {
+    const float silu_g = g_acc / (1.0f + __expf(-g_acc));
+    inter_out[(static_cast<int64_t>(m) * top_k + k_idx) * H_exp + h] = silu_g * u_acc;
+  }
+}
+
+template <typename scalar_t, bool HasQBias>
+__global__ void moe_int8_down_reduce_kernel(
+    const float* __restrict__ inter_in,
+    const int32_t* __restrict__ top_indices,
+    const float* __restrict__ top_weights,
+    const int8_t* __restrict__ down_i8,
+    const float* __restrict__ down_sc,
+    const float* __restrict__ down_bi,
+    scalar_t* __restrict__ out,
+    int32_t M,
+    int32_t top_k,
+    int32_t D,
+    int32_t H_exp,
+    int32_t gs_hid) {
+  const int32_t d = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t m = blockIdx.y;
+  if (m >= M || d >= D) return;
+
+  const int32_t ng_hid = H_exp / gs_hid;
+  float total_acc = 0.0f;
+  for (int32_t k_idx = 0; k_idx < top_k; ++k_idx) {
+    const int32_t exp_id = top_indices[m * top_k + k_idx];
+    const int64_t row_idx = static_cast<int64_t>(exp_id) * D + d;
+    const float* inter_row = inter_in + (static_cast<int64_t>(m) * top_k + k_idx) * H_exp;
+    const int8_t* dw = down_i8 + row_idx * H_exp;
+    const float* dsc = down_sc + row_idx * ng_hid;
+    const float* dbi = HasQBias ? (down_bi + row_idx * ng_hid) : nullptr;
+
+    if constexpr (!HasQBias) {
+      if (ng_hid == 1) {
+        float partial = 0.0f;
+        if ((H_exp & 15) == 0 && is_aligned16(dw) && is_aligned16(inter_row)) {
+          const int32_t num_vec = H_exp >> 4;
+          const uint4* dv = reinterpret_cast<const uint4*>(dw);
+          for (int32_t v_idx = lane; v_idx < num_vec; v_idx += 32) {
+            partial += dot16_int8_vec128<float, false>(dv[v_idx], inter_row + (v_idx << 4), 1.0f, 0.0f);
+          }
+        } else {
+          for (int32_t h = lane; h < H_exp; h += 32) {
+            partial += inter_row[h] * static_cast<float>(dw[h]);
+          }
+        }
+        total_acc += (top_weights[m * top_k + k_idx] * dsc[0]) * warp_reduce_sum(partial);
+        continue;
+      }
+    }
+
+    float partial = 0.0f;
+    if ((H_exp & 15) == 0 && (gs_hid & 15) == 0 && is_aligned16(dw) && is_aligned16(inter_row)) {
+      const int32_t num_vec = H_exp >> 4;
+      const uint4* dv = reinterpret_cast<const uint4*>(dw);
+      for (int32_t v_idx = lane; v_idx < num_vec; v_idx += 32) {
+        const int32_t h0 = v_idx << 4;
+        const int32_t grp = h0 / gs_hid;
+        partial += dot16_int8_vec128<float, HasQBias>(
+            dv[v_idx], inter_row + h0, dsc[grp], HasQBias ? dbi[grp] : 0.0f);
+      }
+    } else {
+      for (int32_t h = lane; h < H_exp; h += 32) {
+        const int32_t grp = h / gs_hid;
+        partial += inter_row[h] * fmaf(static_cast<float>(dw[h]), dsc[grp], HasQBias ? dbi[grp] : 0.0f);
+      }
+    }
+    total_acc += top_weights[m * top_k + k_idx] * warp_reduce_sum(partial);
+  }
+  if (lane == 0) {
+    out[static_cast<int64_t>(m) * D + d] = from_f32<scalar_t>(total_acc);
+  }
+}
+
 template <typename scalar_t>
 __global__ void moe_bf16_gate_up_kernel(
     const scalar_t* __restrict__ x,
@@ -2134,6 +2717,7 @@ enum class MoeWeightFormat : int32_t {
   kFp8 = 1,
   kBf16 = 2,
   kInt4FloatZero = 3,
+  kInt8 = 4,
 };
 
 // On-device expert histogram, prefix sum, token-expert pair permutation, and 64-row CTA tile builder
@@ -2282,6 +2866,43 @@ __device__ __forceinline__ void load_moe_weight_row8(
         dst_smem8[i] = ((gk0 + i) < K)
                            ? __float2bfloat16(decode_fp8_e4m3fn(w_row[gk0 + i]) * sc)
                            : __float2bfloat16(0.0f);
+      }
+    }
+  } else if constexpr (Fmt == MoeWeightFormat::kInt8) {
+    const int32_t num_groups = K / group_size;
+    const int64_t row_idx = static_cast<int64_t>(exp_id) * out_rows + out_row;
+    const int8_t* w_row = static_cast<const int8_t*>(raw_w) + row_idx * K;
+    const float* sc_row = static_cast<const float*>(raw_sc) + row_idx * num_groups;
+    const float* bi_row =
+        raw_zr ? (static_cast<const float*>(raw_zr) + row_idx * num_groups) : nullptr;
+    if ((gk0 + 7) < K && (group_size & 7) == 0 &&
+        ((reinterpret_cast<uintptr_t>(w_row + gk0) & 7u) == 0u)) {
+      const uint2 v8 = *reinterpret_cast<const uint2*>(w_row + gk0);
+      float q_lo[4], q_hi[4];
+      unpack_int8x4_f32(v8.x, q_lo);
+      unpack_int8x4_f32(v8.y, q_hi);
+      const int32_t grp = gk0 / group_size;
+      const float sc = sc_row[grp];
+      const float bi = bi_row ? bi_row[grp] : 0.0f;
+      *reinterpret_cast<__nv_bfloat162*>(dst_smem8) =
+          __floats2bfloat162_rn(fmaf(q_lo[0], sc, bi), fmaf(q_lo[1], sc, bi));
+      *reinterpret_cast<__nv_bfloat162*>(dst_smem8 + 2) =
+          __floats2bfloat162_rn(fmaf(q_lo[2], sc, bi), fmaf(q_lo[3], sc, bi));
+      *reinterpret_cast<__nv_bfloat162*>(dst_smem8 + 4) =
+          __floats2bfloat162_rn(fmaf(q_hi[0], sc, bi), fmaf(q_hi[1], sc, bi));
+      *reinterpret_cast<__nv_bfloat162*>(dst_smem8 + 6) =
+          __floats2bfloat162_rn(fmaf(q_hi[2], sc, bi), fmaf(q_hi[3], sc, bi));
+    } else {
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int32_t kc = gk0 + i;
+        if (kc < K) {
+          const int32_t grp = kc / group_size;
+          dst_smem8[i] = __float2bfloat16(
+              fmaf(static_cast<float>(w_row[kc]), sc_row[grp], bi_row ? bi_row[grp] : 0.0f));
+        } else {
+          dst_smem8[i] = __float2bfloat16(0.0f);
+        }
       }
     }
   } else {
@@ -3810,6 +4431,225 @@ torch::Tensor int4_groupwise_gemm(
   return out_2d.reshape(out_shape);
 }
 
+torch::Tensor int8_groupwise_gemm(
+    const torch::Tensor& x,
+    const torch::Tensor& qweight_i8,
+    const torch::Tensor& scales,
+    const torch::Tensor& qbiases,
+    const torch::Tensor& bias,
+    int32_t group_size) {
+  TORCH_CHECK(
+      x.is_cuda() && qweight_i8.is_cuda() && scales.is_cuda(),
+      "All tensors in int8_groupwise_gemm must be CUDA tensors");
+  TORCH_CHECK(
+      qweight_i8.is_contiguous() && scales.is_contiguous() &&
+          qweight_i8.scalar_type() == torch::kInt8 && qweight_i8.dim() == 2 &&
+          scales.scalar_type() == torch::kFloat32,
+      "qweight_i8 must be contiguous 2D int8 and scales contiguous float32");
+  const c10::cuda::CUDAGuard device_guard(x.device());
+  const auto orig_sizes = x.sizes().vec();
+  const int32_t K = static_cast<int32_t>(orig_sizes.back());
+  const int32_t M = static_cast<int32_t>(x.numel() / K);
+  const int32_t N = static_cast<int32_t>(qweight_i8.size(0));
+  TORCH_CHECK(qweight_i8.size(1) == K, "qweight_i8 K dimension mismatch in int8_groupwise_gemm");
+  TORCH_CHECK(
+      group_size > 0 && (K % group_size) == 0,
+      "K must be divisible by positive group_size in int8_groupwise_gemm");
+  const int32_t num_groups = K / group_size;
+  TORCH_CHECK(
+      scales.numel() == static_cast<int64_t>(N) * num_groups,
+      "scales numel mismatch in int8_groupwise_gemm");
+
+  const bool has_qbias = qbiases.defined() && qbiases.numel() > 0;
+  if (has_qbias) {
+    TORCH_CHECK(
+        qbiases.is_cuda() && qbiases.is_contiguous() &&
+            qbiases.scalar_type() == torch::kFloat32 &&
+            qbiases.numel() == static_cast<int64_t>(N) * num_groups,
+        "qbiases must be contiguous CUDA float32 matching scales shape");
+  }
+  const bool has_bias = bias.defined() && bias.numel() > 0;
+  if (has_bias) {
+    TORCH_CHECK(
+        bias.is_cuda() && bias.is_contiguous() && bias.scalar_type() == x.scalar_type() &&
+            bias.numel() == N,
+        "bias must be a contiguous CUDA tensor matching x dtype and output N");
+  }
+  if (M == 0) {
+    auto out_shape = orig_sizes;
+    out_shape.back() = N;
+    return torch::empty(out_shape, x.options());
+  }
+
+  auto x_2d = x.reshape({M, K}).contiguous();
+  auto out_2d = torch::empty({M, N}, x.options());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const float* qbi_ptr = has_qbias ? qbiases.data_ptr<float>() : nullptr;
+  const bool per_channel_fast = (num_groups == 1) && (!has_qbias);
+
+  if (x.scalar_type() == torch::kBFloat16 && M > 2 && M <= 32) {
+    const __nv_bfloat16* b_ptr =
+        has_bias ? reinterpret_cast<const __nv_bfloat16*>(bias.data_ptr<at::BFloat16>()) : nullptr;
+    dim3 block(256);
+    dim3 grid((N + 63) / 64, (M + 31) / 32);
+    if (per_channel_fast) {
+      int8_tiled_wmma_m32_bf16_kernel<true, false><<<grid, block, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x_2d.data_ptr<at::BFloat16>()),
+          qweight_i8.data_ptr<int8_t>(),
+          scales.data_ptr<float>(),
+          nullptr,
+          b_ptr,
+          has_bias,
+          reinterpret_cast<__nv_bfloat16*>(out_2d.data_ptr<at::BFloat16>()),
+          M,
+          N,
+          K,
+          group_size);
+    } else if (has_qbias) {
+      int8_tiled_wmma_m32_bf16_kernel<false, true><<<grid, block, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x_2d.data_ptr<at::BFloat16>()),
+          qweight_i8.data_ptr<int8_t>(),
+          scales.data_ptr<float>(),
+          qbi_ptr,
+          b_ptr,
+          has_bias,
+          reinterpret_cast<__nv_bfloat16*>(out_2d.data_ptr<at::BFloat16>()),
+          M,
+          N,
+          K,
+          group_size);
+    } else {
+      int8_tiled_wmma_m32_bf16_kernel<false, false><<<grid, block, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x_2d.data_ptr<at::BFloat16>()),
+          qweight_i8.data_ptr<int8_t>(),
+          scales.data_ptr<float>(),
+          nullptr,
+          b_ptr,
+          has_bias,
+          reinterpret_cast<__nv_bfloat16*>(out_2d.data_ptr<at::BFloat16>()),
+          M,
+          N,
+          K,
+          group_size);
+    }
+  } else if (x.scalar_type() == torch::kBFloat16 && M > 32) {
+    const __nv_bfloat16* b_ptr =
+        has_bias ? reinterpret_cast<const __nv_bfloat16*>(bias.data_ptr<at::BFloat16>()) : nullptr;
+    dim3 block(256);
+    dim3 grid((N + 63) / 64, (M + 63) / 64);
+    if (per_channel_fast) {
+      int8_tiled_wmma_bf16_kernel<true, false><<<grid, block, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x_2d.data_ptr<at::BFloat16>()),
+          qweight_i8.data_ptr<int8_t>(),
+          scales.data_ptr<float>(),
+          nullptr,
+          b_ptr,
+          has_bias,
+          reinterpret_cast<__nv_bfloat16*>(out_2d.data_ptr<at::BFloat16>()),
+          M,
+          N,
+          K,
+          group_size);
+    } else if (has_qbias) {
+      int8_tiled_wmma_bf16_kernel<false, true><<<grid, block, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x_2d.data_ptr<at::BFloat16>()),
+          qweight_i8.data_ptr<int8_t>(),
+          scales.data_ptr<float>(),
+          qbi_ptr,
+          b_ptr,
+          has_bias,
+          reinterpret_cast<__nv_bfloat16*>(out_2d.data_ptr<at::BFloat16>()),
+          M,
+          N,
+          K,
+          group_size);
+    } else {
+      int8_tiled_wmma_bf16_kernel<false, false><<<grid, block, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x_2d.data_ptr<at::BFloat16>()),
+          qweight_i8.data_ptr<int8_t>(),
+          scales.data_ptr<float>(),
+          nullptr,
+          b_ptr,
+          has_bias,
+          reinterpret_cast<__nv_bfloat16*>(out_2d.data_ptr<at::BFloat16>()),
+          M,
+          N,
+          K,
+          group_size);
+    }
+  } else if (x.scalar_type() == torch::kBFloat16) {
+    const __nv_bfloat16* b_ptr =
+        has_bias ? reinterpret_cast<const __nv_bfloat16*>(bias.data_ptr<at::BFloat16>()) : nullptr;
+    constexpr int32_t warps_per_block = 8;
+    dim3 block(warps_per_block * 32);
+    dim3 grid((N + warps_per_block - 1) / warps_per_block, M);
+    if (has_qbias) {
+      int8_groupwise_gemv_kernel<__nv_bfloat16, true><<<grid, block, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x_2d.data_ptr<at::BFloat16>()),
+          qweight_i8.data_ptr<int8_t>(),
+          scales.data_ptr<float>(),
+          qbi_ptr,
+          b_ptr,
+          has_bias,
+          reinterpret_cast<__nv_bfloat16*>(out_2d.data_ptr<at::BFloat16>()),
+          M,
+          N,
+          K,
+          group_size);
+    } else {
+      int8_groupwise_gemv_kernel<__nv_bfloat16, false><<<grid, block, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x_2d.data_ptr<at::BFloat16>()),
+          qweight_i8.data_ptr<int8_t>(),
+          scales.data_ptr<float>(),
+          nullptr,
+          b_ptr,
+          has_bias,
+          reinterpret_cast<__nv_bfloat16*>(out_2d.data_ptr<at::BFloat16>()),
+          M,
+          N,
+          K,
+          group_size);
+    }
+  } else {
+    TORCH_CHECK(x.scalar_type() == torch::kFloat32, "Unsupported dtype in int8_groupwise_gemm");
+    const float* b_ptr = has_bias ? bias.data_ptr<float>() : nullptr;
+    constexpr int32_t warps_per_block = 8;
+    dim3 block(warps_per_block * 32);
+    dim3 grid((N + warps_per_block - 1) / warps_per_block, M);
+    if (has_qbias) {
+      int8_groupwise_gemv_kernel<float, true><<<grid, block, 0, stream>>>(
+          x_2d.data_ptr<float>(),
+          qweight_i8.data_ptr<int8_t>(),
+          scales.data_ptr<float>(),
+          qbi_ptr,
+          b_ptr,
+          has_bias,
+          out_2d.data_ptr<float>(),
+          M,
+          N,
+          K,
+          group_size);
+    } else {
+      int8_groupwise_gemv_kernel<float, false><<<grid, block, 0, stream>>>(
+          x_2d.data_ptr<float>(),
+          qweight_i8.data_ptr<int8_t>(),
+          scales.data_ptr<float>(),
+          nullptr,
+          b_ptr,
+          has_bias,
+          out_2d.data_ptr<float>(),
+          M,
+          N,
+          K,
+          group_size);
+    }
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  auto out_shape = orig_sizes;
+  out_shape.back() = N;
+  return out_2d.reshape(out_shape);
+}
+
 torch::Tensor fp8_gemv(
     const torch::Tensor& x,
     const torch::Tensor& qweight_u8,
@@ -4127,6 +4967,205 @@ torch::Tensor moe_fp8_grouped_gemm(
         down_sc.data_ptr<float>(),
         out_2d.data_ptr<float>(),
         M, top_k, D, H_exp);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out_2d.reshape(orig_sizes);
+}
+
+torch::Tensor moe_int8_grouped_gemm(
+    const torch::Tensor& x,
+    const torch::Tensor& top_indices,
+    const torch::Tensor& top_weights,
+    const torch::Tensor& gate_i8,
+    const torch::Tensor& gate_sc,
+    const torch::Tensor& gate_bi,
+    const torch::Tensor& up_i8,
+    const torch::Tensor& up_sc,
+    const torch::Tensor& up_bi,
+    const torch::Tensor& down_i8,
+    const torch::Tensor& down_sc,
+    const torch::Tensor& down_bi,
+    int32_t gs_in,
+    int32_t gs_hid) {
+  TORCH_CHECK(
+      x.is_cuda() && top_indices.is_cuda() && top_weights.is_cuda() && gate_i8.is_cuda() &&
+          gate_sc.is_cuda() && up_i8.is_cuda() && up_sc.is_cuda() && down_i8.is_cuda() &&
+          down_sc.is_cuda(),
+      "All tensors in moe_int8_grouped_gemm must be CUDA tensors");
+  TORCH_CHECK(
+      gate_i8.is_contiguous() && gate_sc.is_contiguous() && up_i8.is_contiguous() &&
+          up_sc.is_contiguous() && down_i8.is_contiguous() && down_sc.is_contiguous() &&
+          gate_i8.scalar_type() == torch::kInt8 && up_i8.scalar_type() == torch::kInt8 &&
+          down_i8.scalar_type() == torch::kInt8 &&
+          gate_sc.scalar_type() == torch::kFloat32 && up_sc.scalar_type() == torch::kFloat32 &&
+          down_sc.scalar_type() == torch::kFloat32,
+      "moe_int8_grouped_gemm requires contiguous int8 weights and float32 scales");
+  const c10::cuda::CUDAGuard device_guard(x.device());
+  const auto orig_sizes = x.sizes().vec();
+  const int32_t D = static_cast<int32_t>(orig_sizes.back());
+  const int32_t M = static_cast<int32_t>(x.numel() / D);
+  if (M == 0) return torch::empty_like(x);
+  const int32_t top_k = static_cast<int32_t>(top_indices.size(1));
+  const int32_t num_experts = static_cast<int32_t>(gate_i8.size(0));
+  const int32_t H_exp = static_cast<int32_t>(gate_i8.size(1));
+  TORCH_CHECK(
+      gs_in > 0 && gs_hid > 0 && (D % gs_in) == 0 && (H_exp % gs_hid) == 0,
+      "D and H_exp must be divisible by positive gs_in and gs_hid in moe_int8_grouped_gemm");
+  const int64_t exp_gu_groups =
+      static_cast<int64_t>(num_experts) * H_exp * (D / gs_in);
+  const int64_t exp_dn_groups =
+      static_cast<int64_t>(num_experts) * D * (H_exp / gs_hid);
+  TORCH_CHECK(
+      gate_sc.numel() == exp_gu_groups && up_sc.numel() == exp_gu_groups &&
+          down_sc.numel() == exp_dn_groups,
+      "moe_int8_grouped_gemm scale numel mismatch");
+
+  const bool has_qbias = gate_bi.defined() && gate_bi.numel() > 0;
+  if (has_qbias) {
+    TORCH_CHECK(
+        gate_bi.is_cuda() && up_bi.is_cuda() && down_bi.is_cuda() &&
+            gate_bi.is_contiguous() && up_bi.is_contiguous() && down_bi.is_contiguous() &&
+            gate_bi.scalar_type() == torch::kFloat32 && up_bi.scalar_type() == torch::kFloat32 &&
+            down_bi.scalar_type() == torch::kFloat32 &&
+            gate_bi.numel() == exp_gu_groups && up_bi.numel() == exp_gu_groups &&
+            down_bi.numel() == exp_dn_groups,
+        "moe_int8_grouped_gemm qbias tensors must be contiguous CUDA float32 matching scales");
+  }
+
+  auto x_2d = x.reshape({M, D}).contiguous();
+  auto idx_c = top_indices.contiguous();
+  auto wts_f32 = top_weights.to(torch::kFloat32).contiguous();
+  auto out_2d = torch::empty({M, D}, x.options());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+  const float* gbi_ptr = has_qbias ? gate_bi.data_ptr<float>() : nullptr;
+  const float* ubi_ptr = has_qbias ? up_bi.data_ptr<float>() : nullptr;
+  const float* dbi_ptr = has_qbias ? down_bi.data_ptr<float>() : nullptr;
+
+  if (x.scalar_type() == torch::kBFloat16 && should_use_sorted_moe_wmma(M, top_k, num_experts)) {
+    launch_moe_sorted_wmma_bf16<MoeWeightFormat::kInt8>(
+        x_2d,
+        idx_c,
+        wts_f32,
+        gate_i8.data_ptr<int8_t>(),
+        gate_sc.data_ptr<float>(),
+        gbi_ptr,
+        up_i8.data_ptr<int8_t>(),
+        up_sc.data_ptr<float>(),
+        ubi_ptr,
+        down_i8.data_ptr<int8_t>(),
+        down_sc.data_ptr<float>(),
+        dbi_ptr,
+        out_2d,
+        M,
+        top_k,
+        num_experts,
+        H_exp,
+        D,
+        gs_in,
+        gs_hid,
+        stream);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out_2d.reshape(orig_sizes);
+  }
+
+  auto inter = torch::empty(
+      {M, top_k, H_exp}, torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
+
+  constexpr int32_t warps = 8;
+  dim3 block(warps * 32);
+  dim3 grid_gu((H_exp + warps - 1) / warps, M, top_k);
+  dim3 grid_dn((D + warps - 1) / warps, M);
+
+  if (x.scalar_type() == torch::kBFloat16) {
+    if (has_qbias) {
+      moe_int8_gate_up_kernel<__nv_bfloat16, true><<<grid_gu, block, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x_2d.data_ptr<at::BFloat16>()),
+          idx_c.data_ptr<int32_t>(),
+          gate_i8.data_ptr<int8_t>(),
+          gate_sc.data_ptr<float>(),
+          gbi_ptr,
+          up_i8.data_ptr<int8_t>(),
+          up_sc.data_ptr<float>(),
+          ubi_ptr,
+          inter.data_ptr<float>(),
+          M, top_k, H_exp, D, gs_in);
+      moe_int8_down_reduce_kernel<__nv_bfloat16, true><<<grid_dn, block, 0, stream>>>(
+          inter.data_ptr<float>(),
+          idx_c.data_ptr<int32_t>(),
+          wts_f32.data_ptr<float>(),
+          down_i8.data_ptr<int8_t>(),
+          down_sc.data_ptr<float>(),
+          dbi_ptr,
+          reinterpret_cast<__nv_bfloat16*>(out_2d.data_ptr<at::BFloat16>()),
+          M, top_k, D, H_exp, gs_hid);
+    } else {
+      moe_int8_gate_up_kernel<__nv_bfloat16, false><<<grid_gu, block, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x_2d.data_ptr<at::BFloat16>()),
+          idx_c.data_ptr<int32_t>(),
+          gate_i8.data_ptr<int8_t>(),
+          gate_sc.data_ptr<float>(),
+          nullptr,
+          up_i8.data_ptr<int8_t>(),
+          up_sc.data_ptr<float>(),
+          nullptr,
+          inter.data_ptr<float>(),
+          M, top_k, H_exp, D, gs_in);
+      moe_int8_down_reduce_kernel<__nv_bfloat16, false><<<grid_dn, block, 0, stream>>>(
+          inter.data_ptr<float>(),
+          idx_c.data_ptr<int32_t>(),
+          wts_f32.data_ptr<float>(),
+          down_i8.data_ptr<int8_t>(),
+          down_sc.data_ptr<float>(),
+          nullptr,
+          reinterpret_cast<__nv_bfloat16*>(out_2d.data_ptr<at::BFloat16>()),
+          M, top_k, D, H_exp, gs_hid);
+    }
+  } else {
+    TORCH_CHECK(x.scalar_type() == torch::kFloat32, "Unsupported dtype in moe_int8_grouped_gemm");
+    if (has_qbias) {
+      moe_int8_gate_up_kernel<float, true><<<grid_gu, block, 0, stream>>>(
+          x_2d.data_ptr<float>(),
+          idx_c.data_ptr<int32_t>(),
+          gate_i8.data_ptr<int8_t>(),
+          gate_sc.data_ptr<float>(),
+          gbi_ptr,
+          up_i8.data_ptr<int8_t>(),
+          up_sc.data_ptr<float>(),
+          ubi_ptr,
+          inter.data_ptr<float>(),
+          M, top_k, H_exp, D, gs_in);
+      moe_int8_down_reduce_kernel<float, true><<<grid_dn, block, 0, stream>>>(
+          inter.data_ptr<float>(),
+          idx_c.data_ptr<int32_t>(),
+          wts_f32.data_ptr<float>(),
+          down_i8.data_ptr<int8_t>(),
+          down_sc.data_ptr<float>(),
+          dbi_ptr,
+          out_2d.data_ptr<float>(),
+          M, top_k, D, H_exp, gs_hid);
+    } else {
+      moe_int8_gate_up_kernel<float, false><<<grid_gu, block, 0, stream>>>(
+          x_2d.data_ptr<float>(),
+          idx_c.data_ptr<int32_t>(),
+          gate_i8.data_ptr<int8_t>(),
+          gate_sc.data_ptr<float>(),
+          nullptr,
+          up_i8.data_ptr<int8_t>(),
+          up_sc.data_ptr<float>(),
+          nullptr,
+          inter.data_ptr<float>(),
+          M, top_k, H_exp, D, gs_in);
+      moe_int8_down_reduce_kernel<float, false><<<grid_dn, block, 0, stream>>>(
+          inter.data_ptr<float>(),
+          idx_c.data_ptr<int32_t>(),
+          wts_f32.data_ptr<float>(),
+          down_i8.data_ptr<int8_t>(),
+          down_sc.data_ptr<float>(),
+          nullptr,
+          out_2d.data_ptr<float>(),
+          M, top_k, D, H_exp, gs_hid);
+    }
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out_2d.reshape(orig_sizes);

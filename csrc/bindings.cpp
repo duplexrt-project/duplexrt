@@ -488,11 +488,13 @@ PYBIND11_MODULE(_C, m) {
   cu.def("streaming_causal_conv1d", &duplexrt::cuda::streaming_causal_conv1d);
   cu.def("copy_or_zero_slots", &duplexrt::cuda::copy_or_zero_slots);
   cu.def("int4_groupwise_gemm", &duplexrt::cuda::int4_groupwise_gemm);
+  cu.def("int8_groupwise_gemm", &duplexrt::cuda::int8_groupwise_gemm);
   cu.def("fp8_gemv", &duplexrt::cuda::fp8_gemv);
   cu.def("quantize_fp8_rowwise", &duplexrt::cuda::quantize_fp8_rowwise);
   cu.def("fp8_rowwise_epilogue", &duplexrt::cuda::fp8_rowwise_epilogue);
   cu.def("moe_int4_grouped_gemm", &duplexrt::cuda::moe_int4_grouped_gemm);
   cu.def("moe_fp8_grouped_gemm", &duplexrt::cuda::moe_fp8_grouped_gemm);
+  cu.def("moe_int8_grouped_gemm", &duplexrt::cuda::moe_int8_grouped_gemm);
   cu.def("moe_bf16_grouped_gemm", &duplexrt::cuda::moe_bf16_grouped_gemm);
   cu.def("device_gumbel_sample", &duplexrt::cuda::device_gumbel_sample);
   cu.def("device_gumbel_sample_vec", &duplexrt::cuda::device_gumbel_sample_vec);
