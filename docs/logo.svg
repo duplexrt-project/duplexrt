@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="bg" cx="512" cy="390" r="700" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#131F38"/>
+      <stop offset="100%" stop-color="#080D1A"/>
+    </radialGradient>
+    <linearGradient id="inGrad" x1="192" y1="356" x2="832" y2="356" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <linearGradient id="outGrad" x1="832" y1="668" x2="192" y2="668" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="50%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#F43F5E"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="992" height="992" rx="220" fill="url(#bg)" stroke="#26354D" stroke-width="16"/>
+  <line x1="192" y1="244" x2="192" y2="780" stroke="#1E293B" stroke-width="8" stroke-linecap="round"/>
+  <line x1="512" y1="244" x2="512" y2="780" stroke="#1E293B" stroke-width="8" stroke-linecap="round"/>
+  <line x1="832" y1="244" x2="832" y2="780" stroke="#1E293B" stroke-width="8" stroke-linecap="round"/>
+  <path d="M 192.0 356.0 C 243.0 311.4, 281.0 278.0, 332.0 278.0 C 401.9 278.0, 454.1 434.0, 524.0 434.0 C 585.2 434.0, 630.8 356.0, 692.0 356.0 L 806.0 356.0" fill="none" stroke="url(#inGrad)" stroke-width="78" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 716.0 262.0 L 826.0 356.0 L 716.0 450.0" fill="none" stroke="url(#inGrad)" stroke-width="78" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 832.0 668.0 C 781.0 712.6, 743.0 746.0, 692.0 746.0 C 622.1 746.0, 569.9 590.0, 500.0 590.0 C 438.8 590.0, 393.2 668.0, 332.0 668.0 L 218.0 668.0" fill="none" stroke="url(#outGrad)" stroke-width="78" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 308.0 762.0 L 198.0 668.0 L 308.0 574.0" fill="none" stroke="url(#outGrad)" stroke-width="78" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

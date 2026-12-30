@@ -1,0 +1,29 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C / C++ / CUDA extensions
+*.so
+*.dylib
+*.o
+*.cu.o
+build/
+dist/
+*.egg-info/
+
+# Environments
+.env
+.env.*
+.venv/
+venv/
+ENV/
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
+
+# Local binary & test caches
+.bin/
+.pytest_cache/

@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            extras: "dev"
+          - os: macos-15
+            extras: "metal,dev"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build C++20 narrow-waist extension and install package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[${{ matrix.extras }}]"
+
+      - name: Verify CLI entrypoints
+        run: |
+          duplexrt --help
+          python -m duplexrt --help
+          python -m duplexrt.launch_server --help
+
+      - name: Run narrow-waist, adapter & OpenAI serving test suite
+        run: pytest -v tests/
