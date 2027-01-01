@@ -253,6 +253,14 @@ class _CompiledKVChatModel(OmniModel):
         tok_0 = be.int32_tensor([int(be.scalar_i32(inputs[0][1])) % self.vocab_size])
         tok_batch = be.reshape(tok_0, (1, 1)) if B_bkt == 1 else be.zeros((B_bkt, 1), dtype="int32")
         slot = ctx.acquire_causal_metadata_slot(self.kv, 1, valid_lens)
+        t_obs_grid = slot.token_t_obs_ns_np.reshape(B_bkt, 1)
+        t_now_grid = slot.t_now_grid_np
+        t_obs_grid.fill(0)
+        t_now_grid.fill(0)
+        for b_idx in range(ctx.real_batch_size):
+            t_step = int(ctx.step_ids[b_idx]) * 1000
+            t_obs_grid[b_idx, 0] = t_step
+            t_now_grid[b_idx, 0] = t_step
         any_stoch, row_filters = ctx.engine.populate_batch_sampling(
             ctx.session_ids, ctx.step_ids, B_bkt, slot.rng_seeds_np, slot.rng_temps_np
         )

@@ -436,6 +436,11 @@ def run_hf_worker(
     model.eval()
     thinker = model.thinker
 
+    def _crop_cache_to(c: Any, target_len: int) -> None:
+        rem = int(c.get_seq_length()) - int(target_len)
+        if rem > 0:
+            c.crop(-rem)
+
     def _sync() -> None:
         if device == "cuda":
             torch.cuda.synchronize()
@@ -563,7 +568,7 @@ def run_hf_worker(
             cache_at_6_len = past_len
 
     # --- Pillar 3b: Mid-Session 3-Frame Burst Freshness appended onto 6-frame DynamicCache ---
-    cache.crop(cache_at_6_len)
+    _crop_cache_to(cache, cache_at_6_len)
     past_len = cache_at_6_len
     b_inp = _to_dev(burst_3_cpu)
     _sync()
@@ -709,7 +714,7 @@ def run_hf_worker(
     v_len = int(vcmd_dev["input_ids"].shape[1])
     _sync()
     t_v0 = time.perf_counter()
-    bc_voice.crop(conf_len_v)
+    _crop_cache_to(bc_voice, conf_len_v)
     vc_pos = torch.arange(conf_len_v, conf_len_v + v_len, device=device, dtype=torch.long)
     vc_mask = torch.ones((1, conf_len_v + v_len), device=device, dtype=torch.long)
     vc_pids = vc_pos.unsqueeze(0).unsqueeze(0).expand(3, 1, v_len)
@@ -734,7 +739,7 @@ def run_hf_worker(
     vd_len = int(vd_dev["input_ids"].shape[1])
     _sync()
     t_int0 = time.perf_counter()
-    bc_vis.crop(conf_len_vis)
+    _crop_cache_to(bc_vis, conf_len_vis)
     vd_pos = torch.arange(conf_len_vis, conf_len_vis + vd_len, device=device, dtype=torch.long)
     vd_mask = torch.ones((1, conf_len_vis + vd_len), device=device, dtype=torch.long)
     vd_pids = vd_pos.unsqueeze(0).unsqueeze(0).expand(3, 1, vd_len)
